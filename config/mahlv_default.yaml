@@ -1,0 +1,38 @@
+# MAHLV Default Configuration
+
+weights:
+  w1: 0.2  # Association consistency (r1)
+  w2: 0.2  # Old-location ARP probe (r2)
+  w3: 0.2  # Kinematic plausibility (r3)
+  w4: 0.2  # Flow continuity (r4)
+  w5: 0.2  # Binding consistency (r5)
+
+kinematics:
+  v_max: 30.0   # Maximum plausible host speed (m/s)
+  R_c: 150.0    # RSU coverage radius (m)
+  rho: 0.8      # Coverage gap penalty factor
+
+windows:
+  T_p: 0.05     # ARP probe timeout (s)
+  delta_a: 2.0  # Association disassociation window (s)
+  delta_f: 2.0  # Flow continuity observation window (s)
+  delta_d: 5.0  # DHCP binding validity window (s)
+  delta_r: 0.5  # Re-check delay for uncertain claims (s)
+  n_min: 5      # Minimum packet delta for flow continuity (r4)
+
+thresholds:
+  N: 100              # Circular sliding window capacity
+  N_0: 20             # Cold-start minimum sample count
+  k: 2.0              # Standard deviation multiplier
+  tau_floor: 0.4      # Minimum high threshold (must exceed max(w_k))
+  lambda_ratio: 0.5   # Ratio tau_low / tau_high
+
+logging:
+  decision_log_path: "logs/mahlv_decisions.jsonl"
+
+# RSU physical coordinates (x, y) in meters
+rsu_coordinates:
+  rsu1: [0.0, 0.0]
+  rsu2: [250.0, 0.0]
+  rsu3: [500.0, 0.0]
+  rsu4: [750.0, 0.0]
