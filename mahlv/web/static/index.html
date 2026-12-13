@@ -43,23 +43,24 @@
     }
     button.primary:hover { background: #1d4ed8; }
     main {
-      max-width: 1180px;
-      margin: 20px auto;
-      padding: 0 20px 24px;
+      width: 100%;
+      margin: 0;
+      padding: 18px 24px 24px;
       display: grid;
-      grid-template-columns: 1.55fr 1fr;
-      gap: 16px;
+      grid-template-columns: 1.65fr 1fr;
+      gap: 18px;
+      align-items: start;
     }
-    @media (max-width: 920px) { main { grid-template-columns: 1fr; } }
+    @media (max-width: 1024px) { main { grid-template-columns: 1fr; } }
     .card {
       background: #ffffff;
       border: 1px solid #d1d5db;
       border-radius: 8px;
-      padding: 16px;
+      padding: 18px 20px;
     }
     .card h2 {
       margin: 0 0 12px;
-      font-size: 0.98rem;
+      font-size: 1.05rem;
       color: #111827;
       display: flex;
       justify-content: space-between;
@@ -70,14 +71,15 @@
     .sim-meta {
       display: flex;
       justify-content: space-between;
-      font-size: 0.84rem;
-      color: #4b5563;
-      margin-bottom: 8px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      color: #374151;
+      margin-bottom: 10px;
       font-variant-numeric: tabular-nums;
     }
     canvas {
       width: 100%;
-      height: 250px;
+      height: 340px;
       background: #f8fafc;
       border: 1px solid #cbd5e1;
       border-radius: 6px;
@@ -117,30 +119,36 @@
       font-size: 0.88rem;
     }
     .step-desc { font-size: 0.82rem; color: #4b5563; margin-top: 3px; }
-    .signal-row { margin-bottom: 11px; }
+    .signal-row { margin-bottom: 13px; }
     .signal-label {
       display: flex;
       justify-content: space-between;
-      font-size: 0.84rem;
-      color: #374151;
-      margin-bottom: 4px;
+      font-size: 0.92rem;
+      font-weight: 600;
+      color: #1f2937;
+      margin-bottom: 2px;
+    }
+    .signal-help {
+      font-size: 0.78rem;
+      color: #6b7280;
+      margin-bottom: 5px;
     }
     .bar-track {
-      height: 9px;
+      height: 11px;
       background: #e5e7eb;
       border-radius: 4px;
       overflow: hidden;
     }
     .bar-fill { height: 100%; width: 0%; background: #16a34a; transition: width 0.2s ease; }
     .score-box {
-      margin-top: 14px;
-      padding: 12px;
+      margin-top: 16px;
+      padding: 14px;
       border-radius: 6px;
       background: #f8fafc;
       border: 1px solid #cbd5e1;
     }
-    .score-main { display: flex; justify-content: space-between; align-items: baseline; }
-    .score-val { font-size: 1.5rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .score-main { display: flex; justify-content: space-between; align-items: baseline; font-size: 0.96rem; font-weight: 600; }
+    .score-val { font-size: 1.75rem; font-weight: 700; font-variant-numeric: tabular-nums; }
     .packet-log {
       margin-top: 14px;
       border-top: 1px solid #e5e7eb;
@@ -185,7 +193,7 @@
         <span id="clockLabel">Simulation Time: 0.0 s</span>
         <span id="posLabel">Vehicle Position: 0 m (RSU1)</span>
       </div>
-      <canvas id="highwayCanvas" width="760" height="250"></canvas>
+      <canvas id="highwayCanvas" width="1040" height="340"></canvas>
       <div class="timeline" id="timeline"></div>
     </section>
 
@@ -196,11 +204,31 @@
       </h2>
 
       <div id="signalsContainer">
-        <div class="signal-row"><div class="signal-label"><span>r₁ Association Consistency</span><span id="val_r1">0.00</span></div><div class="bar-track"><div class="bar-fill" id="bar_r1"></div></div></div>
-        <div class="signal-row"><div class="signal-label"><span>r₂ Old-Location ARP Probe</span><span id="val_r2">0.00</span></div><div class="bar-track"><div class="bar-fill" id="bar_r2"></div></div></div>
-        <div class="signal-row"><div class="signal-label"><span>r₃ Kinematic Plausibility</span><span id="val_r3">0.00</span></div><div class="bar-track"><div class="bar-fill" id="bar_r3"></div></div></div>
-        <div class="signal-row"><div class="signal-label"><span>r₄ Flow Continuity</span><span id="val_r4">0.00</span></div><div class="bar-track"><div class="bar-fill" id="bar_r4"></div></div></div>
-        <div class="signal-row"><div class="signal-label"><span>r₅ IP-MAC Binding (DHCP)</span><span id="val_r5">0.00</span></div><div class="bar-track"><div class="bar-fill" id="bar_r5"></div></div></div>
+        <div class="signal-row">
+          <div class="signal-label"><span>r₁ Association Consistency</span><span id="val_r1">0.00</span></div>
+          <div class="signal-help">Did the previous RSU report the car disconnected before the new claim? (0 = clean disconnect, 1 = still connected)</div>
+          <div class="bar-track"><div class="bar-fill" id="bar_r1"></div></div>
+        </div>
+        <div class="signal-row">
+          <div class="signal-label"><span>r₂ Old-Location ARP Probe</span><span id="val_r2">0.00</span></div>
+          <div class="signal-help">Sends a unicast ARP check to the old RSU: 1 = original car still replies there, 0 = no reply.</div>
+          <div class="bar-track"><div class="bar-fill" id="bar_r2"></div></div>
+        </div>
+        <div class="signal-row">
+          <div class="signal-label"><span>r₃ Kinematic Plausibility</span><span id="val_r3">0.00</span></div>
+          <div class="signal-help">Checks if travel speed between RSUs exceeds v_max (30 m/s) or skips an RSU coverage zone.</div>
+          <div class="bar-track"><div class="bar-fill" id="bar_r3"></div></div>
+        </div>
+        <div class="signal-row">
+          <div class="signal-label"><span>r₄ Flow Continuity</span><span id="val_r4">0.00</span></div>
+          <div class="signal-help">Queries switch packet counters at the old port: 1 = data is still actively flowing there.</div>
+          <div class="bar-track"><div class="bar-fill" id="bar_r4"></div></div>
+        </div>
+        <div class="signal-row">
+          <div class="signal-label"><span>r₅ IP-MAC Binding (DHCP)</span><span id="val_r5">0.00</span></div>
+          <div class="signal-help">Checks if the claimed IP changed without a valid recent DHCP lease for this MAC address.</div>
+          <div class="bar-track"><div class="bar-fill" id="bar_r5"></div></div>
+        </div>
       </div>
 
       <div class="score-box">
@@ -312,21 +340,21 @@
 
     function drawScene(carX, carRsu, attackerX, attackerRsu, activeDecision, wheelPhase) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
-      const padX = 75;
-      const roadY = 188;
+      const padX = 95;
+      const roadY = 262;
       const maxM = 750;
       const toX = (m) => padX + (m / maxM) * (canvas.width - 2 * padX);
 
       // Grass / shoulder background
       ctx.fillStyle = "#f1f5f9";
-      ctx.fillRect(0, 0, canvas.width, roadY - 24);
+      ctx.fillRect(0, 0, canvas.width, roadY - 30);
 
       // Asphalt highway
       ctx.fillStyle = "#475569";
-      ctx.fillRect(20, roadY - 22, canvas.width - 40, 44);
+      ctx.fillRect(20, roadY - 28, canvas.width - 40, 56);
       ctx.strokeStyle = "#e2e8f0";
-      ctx.lineWidth = 2;
-      ctx.setLineDash([14, 12]);
+      ctx.lineWidth = 2.5;
+      ctx.setLineDash([16, 14]);
       ctx.beginPath();
       ctx.moveTo(20, roadY);
       ctx.lineTo(canvas.width - 20, roadY);
@@ -343,52 +371,60 @@
         ctx.fillStyle = "rgba(37, 99, 235, 0.06)";
         ctx.strokeStyle = "rgba(37, 99, 235, 0.28)";
         ctx.beginPath();
-        ctx.arc(x, 96, rcPx * 0.62, 0, Math.PI * 2);
+        ctx.arc(x, 128, rcPx * 0.62, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
 
         // RSU mast & antenna
         ctx.fillStyle = "#334155";
-        ctx.fillRect(x - 3, 72, 6, 36);
+        ctx.fillRect(x - 4, 92, 8, 52);
         ctx.fillStyle = "#2563eb";
         ctx.beginPath();
-        ctx.arc(x, 70, 6, 0, Math.PI * 2);
+        ctx.arc(x, 88, 8, 0, Math.PI * 2);
         ctx.fill();
 
         ctx.fillStyle = "#1e293b";
-        ctx.font = "bold 11px Segoe UI, sans-serif";
+        ctx.font = "bold 13px Segoe UI, sans-serif";
         ctx.textAlign = "center";
-        ctx.fillText(`${id.toUpperCase()} (${xm}m)`, x, 54);
+        ctx.fillText(`${id.toUpperCase()} (${xm}m)`, x, 68);
       }
 
       // Wireless link from Car X to its RSU
       const carPx = toX(carX);
       const carRsuX = toX((coords[carRsu] || [0])[0]);
       ctx.strokeStyle = "#16a34a";
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 2.5;
       ctx.beginPath();
-      ctx.moveTo(carPx, roadY - 16);
-      ctx.lineTo(carRsuX, 76);
+      ctx.moveTo(carPx, roadY - 22);
+      ctx.lineTo(carRsuX, 96);
       ctx.stroke();
 
-      // Draw real Car X
-      drawCar(carPx, roadY - 4, "#16a34a", "Car X", wheelPhase);
+      // Draw real Car X (scaled 1.25x for visibility)
+      ctx.save();
+      ctx.translate(carPx, roadY - 4);
+      ctx.scale(1.25, 1.25);
+      drawCar(0, 0, "#16a34a", "Car X", wheelPhase);
+      ctx.restore();
 
       // Draw Attacker spoof if present
       if (attackerX !== null && attackerX !== undefined) {
         const atkPx = toX(attackerX);
         const atkRsuX = toX((coords[attackerRsu] || [250])[0]);
         ctx.strokeStyle = "#dc2626";
-        ctx.lineWidth = 2;
-        ctx.setLineDash([5, 4]);
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([6, 5]);
         ctx.beginPath();
-        ctx.moveTo(atkPx, roadY - 16);
-        ctx.lineTo(atkRsuX, 76);
+        ctx.moveTo(atkPx, roadY - 22);
+        ctx.lineTo(atkRsuX, 96);
         ctx.stroke();
         ctx.setLineDash([]);
 
         const atkLabel = activeDecision === "REJECT" ? "Attacker (BLOCKED)" : "Spoofed Claim";
-        drawCar(atkPx, roadY - 4, "#dc2626", atkLabel, 0);
+        ctx.save();
+        ctx.translate(atkPx, roadY - 4);
+        ctx.scale(1.25, 1.25);
+        drawCar(0, 0, "#dc2626", atkLabel, 0);
+        ctx.restore();
       }
     }
 
