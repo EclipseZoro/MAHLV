@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MAHLV — Vehicle Location Verification Simulation</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+      background: #f4f6f9;
+      color: #1f2937;
+      line-height: 1.5;
+    }
+    header {
+      background: #ffffff;
+      border-bottom: 1px solid #d1d5db;
+      padding: 14px 24px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    header h1 { margin: 0; font-size: 1.15rem; color: #111827; }
+    header p { margin: 2px 0 0; font-size: 0.85rem; color: #6b7280; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    select, button {
+      background: #ffffff;
+      color: #1f2937;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      padding: 7px 12px;
+      font-size: 0.88rem;
+      cursor: pointer;
+    }
+    button.primary {
+      background: #2563eb;
+      color: #ffffff;
+      border-color: #2563eb;
+      font-weight: 600;
+    }
+    button.primary:hover { background: #1d4ed8; }
+    main {
+      max-width: 1180px;
+      margin: 20px auto;
+      padding: 0 20px 24px;
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+      gap: 16px;
+    }
+    @media (max-width: 920px) { main { grid-template-columns: 1fr; } }
+    .card {
+      background: #ffffff;
+      border: 1px solid #d1d5db;
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 0.98rem;
+      color: #111827;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      border-bottom: 1px solid #f1f5f9;
+      padding-bottom: 8px;
+    }
+    .sim-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.84rem;
+      color: #4b5563;
+      margin-bottom: 8px;
+      font-variant-numeric: tabular-nums;
+    }
+    canvas {
+      width: 100%;
+      height: 250px;
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      display: block;
+    }
+    .badge {
+      padding: 2px 9px;
+      border-radius: 4px;
+      font-size: 0.75rem;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .badge.ACCEPT { background: #dcfce7; color: #166534; }
+    .badge.RECHECK { background: #fef3c7; color: #92400e; }
+    .badge.REJECT, .badge.REJECT_SHORT { background: #fee2e2; color: #991b1b; }
+    .badge.INFO, .badge.NEW_HOST, .badge.REFRESH, .badge.DISASSOC {
+      background: #e0f2fe;
+      color: #075985;
+    }
+    .timeline { margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .step-item {
+      padding: 9px 12px;
+      border: 1px solid #e5e7eb;
+      border-radius: 6px;
+      background: #fafafa;
+      cursor: pointer;
+    }
+    .step-item.active {
+      border-color: #2563eb;
+      background: #eff6ff;
+    }
+    .step-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-weight: 600;
+      font-size: 0.88rem;
+    }
+    .step-desc { font-size: 0.82rem; color: #4b5563; margin-top: 3px; }
+    .signal-row { margin-bottom: 11px; }
+    .signal-label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.84rem;
+      color: #374151;
+      margin-bottom: 4px;
+    }
+    .bar-track {
+      height: 9px;
+      background: #e5e7eb;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .bar-fill { height: 100%; width: 0%; background: #16a34a; transition: width 0.2s ease; }
+    .score-box {
+      margin-top: 14px;
+      padding: 12px;
+      border-radius: 6px;
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+    }
+    .score-main { display: flex; justify-content: space-between; align-items: baseline; }
+    .score-val { font-size: 1.5rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .packet-log {
+      margin-top: 14px;
+      border-top: 1px solid #e5e7eb;
+      padding-top: 10px;
+      font-size: 0.82rem;
+      color: #374151;
+    }
+    .packet-log ul { margin: 6px 0 0; padding-left: 18px; }
+    .packet-log li { margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>MAHLV — Vehicle Location Verification Simulation</h1>
+      <p>Mobility-Aware Host Location Verification in Software-Defined Vehicular Networks</p>
+    </div>
+    <div class="controls">
+      <select id="scenarioSelect">
+        <option value="benign">Legitimate Handoff (RSU1 → RSU2)</option>
+        <option value="delayed">Delayed Disassociation (RECHECK → ACCEPT)</option>
+        <option value="A1">Attack A1: Naive Teleport Spoof</option>
+        <option value="A2">Attack A2: Timing-Aware Spoof</option>
+        <option value="A3">Attack A3: Neighbour-RSU Spoof</option>
+        <option value="A4">Attack A4: Victim Suppression</option>
+      </select>
+      <select id="speedSelect" title="Simulation playback speed">
+        <option value="1">1× Real-Time (s)</option>
+        <option value="2">2× Speed</option>
+      </select>
+      <button class="primary" id="runBtn">Start Simulation</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>
+        <span>Highway &amp; RSU Movement</span>
+        <span id="finalBadge" class="badge INFO">Ready</span>
+      </h2>
+      <div class="sim-meta">
+        <span id="clockLabel">Simulation Time: 0.0 s</span>
+        <span id="posLabel">Vehicle Position: 0 m (RSU1)</span>
+      </div>
+      <canvas id="highwayCanvas" width="760" height="250"></canvas>
+      <div class="timeline" id="timeline"></div>
+    </section>
+
+    <section class="card">
+      <h2>
+        <span>Verification Signals &amp; Decision</span>
+        <span id="latencyBadge" style="font-size:0.8rem;color:#6b7280;">Processing: —</span>
+      </h2>
+
+      <div id="signalsContainer">
+        <div class="signal-row"><div class="signal-label"><span>r₁ Association Consistency</span><span id="val_r1">0.00</span></div><div class="bar-track"><div class="bar-fill" id="bar_r1"></div></div></div>
+        <div class="signal-row"><div class="signal-label"><span>r₂ Old-Location ARP Probe</span><span id="val_r2">0.00</span></div><div class="bar-track"><div class="bar-fill" id="bar_r2"></div></div></div>
+        <div class="signal-row"><div class="signal-label"><span>r₃ Kinematic Plausibility</span><span id="val_r3">0.00</span></div><div class="bar-track"><div class="bar-fill" id="bar_r3"></div></div></div>
+        <div class="signal-row"><div class="signal-label"><span>r₄ Flow Continuity</span><span id="val_r4">0.00</span></div><div class="bar-track"><div class="bar-fill" id="bar_r4"></div></div></div>
+        <div class="signal-row"><div class="signal-label"><span>r₅ IP-MAC Binding (DHCP)</span><span id="val_r5">0.00</span></div><div class="bar-track"><div class="bar-fill" id="bar_r5"></div></div></div>
+      </div>
+
+      <div class="score-box">
+        <div class="score-main">
+          <span>Risk Score <code>S = Σ wₖ rₖ</code></span>
+          <span class="score-val" id="scoreVal">0.000</span>
+        </div>
+        <div style="font-size:0.82rem;color:#4b5563;margin-top:6px;" id="thresholdText">
+          τ_low = 0.200 | τ_high = 0.400 | Trusted Location: RSU1
+        </div>
+      </div>
+
+      <div class="packet-log">
+        <strong>Control-Plane Checks Executed:</strong>
+        <ul id="packetList"></ul>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let cfg = null;
+    let currentTrace = null;
+    let rafId = null;
+
+    const canvas = document.getElementById("highwayCanvas");
+    const ctx = canvas.getContext("2d");
+
+    function colorForRisk(v) {
+      if (v >= 0.75) return "#dc2626";
+      if (v >= 0.35) return "#d97706";
+      return "#16a34a";
+    }
+
+    function drawCar(x, y, bodyColor, label, wheelPhase) {
+      ctx.save();
+      ctx.translate(x, y);
+
+      // Shadow
+      ctx.fillStyle = "rgba(0, 0, 0, 0.12)";
+      ctx.beginPath();
+      ctx.ellipse(0, 12, 22, 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Car lower body
+      ctx.fillStyle = bodyColor;
+      ctx.beginPath();
+      ctx.roundRect(-22, -6, 44, 15, 4);
+      ctx.fill();
+
+      // Car roof / cabin
+      ctx.beginPath();
+      ctx.moveTo(-13, -6);
+      ctx.lineTo(-8, -16);
+      ctx.lineTo(9, -16);
+      ctx.lineTo(15, -6);
+      ctx.closePath();
+      ctx.fill();
+
+      // Windshield & rear window
+      ctx.fillStyle = "#e0f2fe";
+      ctx.beginPath();
+      ctx.moveTo(-10, -7);
+      ctx.lineTo(-6, -14);
+      ctx.lineTo(0, -14);
+      ctx.lineTo(0, -7);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.moveTo(2, -7);
+      ctx.lineTo(2, -14);
+      ctx.lineTo(8, -14);
+      ctx.lineTo(12, -7);
+      ctx.closePath();
+      ctx.fill();
+
+      // Headlight & taillight
+      ctx.fillStyle = "#fef08a";
+      ctx.fillRect(19, -3, 3, 5);
+      ctx.fillStyle = "#fca5a5";
+      ctx.fillRect(-22, -3, 2, 5);
+
+      // Wheels
+      [-13, 13].forEach((wx) => {
+        ctx.fillStyle = "#1f2937";
+        ctx.beginPath();
+        ctx.arc(wx, 9, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#d1d5db";
+        ctx.beginPath();
+        ctx.arc(wx, 9, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+        // Simple spoke rotation indicator
+        ctx.strokeStyle = "#4b5563";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(wx + Math.cos(wheelPhase) * 2, 9 + Math.sin(wheelPhase) * 2);
+        ctx.lineTo(wx - Math.cos(wheelPhase) * 2, 9 - Math.sin(wheelPhase) * 2);
+        ctx.stroke();
+      });
+
+      // Label above car
+      ctx.fillStyle = "#111827";
+      ctx.font = "bold 11px Segoe UI, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(label, 0, -21);
+      ctx.restore();
+    }
+
+    function drawScene(carX, carRsu, attackerX, attackerRsu, activeDecision, wheelPhase) {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const padX = 75;
+      const roadY = 188;
+      const maxM = 750;
+      const toX = (m) => padX + (m / maxM) * (canvas.width - 2 * padX);
+
+      // Grass / shoulder background
+      ctx.fillStyle = "#f1f5f9";
+      ctx.fillRect(0, 0, canvas.width, roadY - 24);
+
+      // Asphalt highway
+      ctx.fillStyle = "#475569";
+      ctx.fillRect(20, roadY - 22, canvas.width - 40, 44);
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([14, 12]);
+      ctx.beginPath();
+      ctx.moveTo(20, roadY);
+      ctx.lineTo(canvas.width - 20, roadY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.lineWidth = 1;
+
+      // RSUs & coverage zones
+      const coords = (cfg && cfg.rsu_coordinates) || { rsu1: [0,0], rsu2: [250,0], rsu3: [500,0], rsu4: [750,0] };
+      const rcPx = (150 / maxM) * (canvas.width - 2 * padX);
+
+      for (const [id, [xm]] of Object.entries(coords)) {
+        const x = toX(xm);
+        ctx.fillStyle = "rgba(37, 99, 235, 0.06)";
+        ctx.strokeStyle = "rgba(37, 99, 235, 0.28)";
+        ctx.beginPath();
+        ctx.arc(x, 96, rcPx * 0.62, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // RSU mast & antenna
+        ctx.fillStyle = "#334155";
+        ctx.fillRect(x - 3, 72, 6, 36);
+        ctx.fillStyle = "#2563eb";
+        ctx.beginPath();
+        ctx.arc(x, 70, 6, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = "#1e293b";
+        ctx.font = "bold 11px Segoe UI, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText(`${id.toUpperCase()} (${xm}m)`, x, 54);
+      }
+
+      // Wireless link from Car X to its RSU
+      const carPx = toX(carX);
+      const carRsuX = toX((coords[carRsu] || [0])[0]);
+      ctx.strokeStyle = "#16a34a";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(carPx, roadY - 16);
+      ctx.lineTo(carRsuX, 76);
+      ctx.stroke();
+
+      // Draw real Car X
+      drawCar(carPx, roadY - 4, "#16a34a", "Car X", wheelPhase);
+
+      // Draw Attacker spoof if present
+      if (attackerX !== null && attackerX !== undefined) {
+        const atkPx = toX(attackerX);
+        const atkRsuX = toX((coords[attackerRsu] || [250])[0]);
+        ctx.strokeStyle = "#dc2626";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(atkPx, roadY - 16);
+        ctx.lineTo(atkRsuX, 76);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const atkLabel = activeDecision === "REJECT" ? "Attacker (BLOCKED)" : "Spoofed Claim";
+        drawCar(atkPx, roadY - 4, "#dc2626", atkLabel, 0);
+      }
+    }
+
+    function getLatestVerifiedStep(timeline, idx) {
+      for (let i = idx; i >= 0; i--) {
+        if (timeline[i] && timeline[i].signals) {
+          return timeline[i];
+        }
+      }
+      return timeline[idx];
+    }
+
+    function updateSignals(step, finalProfileRsu) {
+      const s = (step && step.signals) || { r1: 0, r2: 0, r3: 0, r4: 0, r5: 0 };
+      ["r1", "r2", "r3", "r4", "r5"].forEach((k) => {
+        const val = s[k] || 0;
+        document.getElementById(`val_${k}`).textContent = val.toFixed(2);
+        const bar = document.getElementById(`bar_${k}`);
+        bar.style.width = `${Math.round(val * 100)}%`;
+        bar.style.background = colorForRisk(val);
+      });
+
+      const scoreEl = document.getElementById("scoreVal");
+      scoreEl.textContent = step && step.score !== undefined && step.score !== null ? step.score.toFixed(3) : "0.000";
+      scoreEl.style.color = step && step.decision ? colorForRisk(step.score || 0) : "#2563eb";
+
+      const tl = step && step.tau_low !== undefined && step.tau_low !== null ? step.tau_low.toFixed(3) : "0.200";
+      const th = step && step.tau_high !== undefined && step.tau_high !== null ? step.tau_high.toFixed(3) : "0.400";
+      const verdict = step && step.decision ? ` | Verdict: ${step.decision}` : "";
+      document.getElementById("thresholdText").textContent =
+        `τ_low = ${tl} | τ_high = ${th} | Trusted Location: ${(finalProfileRsu || "rsu1").toUpperCase()}${verdict}`;
+
+      document.getElementById("latencyBadge").textContent =
+        step && step.latency_ms !== undefined ? `Controller Processing: ${step.latency_ms.toFixed(3)} ms` : "Processing: —";
+
+      const pktList = document.getElementById("packetList");
+      if (step && step.signals) {
+        pktList.innerHTML = `
+          <li><strong>OFPT_PACKET_IN:</strong> Claim at ${(step.attacker_rsu || step.car_rsu).toUpperCase()}</li>
+          <li><strong>r₁ Association Table:</strong> ${s.r1 === 0 ? "Clean disassoc" : "Still associated at old RSU"} (${s.r1.toFixed(1)})</li>
+          <li><strong>r₂ Unicast ARP Probe (OFPT_PACKET_OUT):</strong> ${s.r2 === 1 ? "Original Car X replied at old RSU!" : "No reply at old RSU"} (${s.r2.toFixed(1)})</li>
+          <li><strong>r₃ Kinematic Check:</strong> ${s.r3 > 0 ? "Implausible speed / gap" : "Speed within v_max"} (${s.r3.toFixed(2)})</li>
+          <li><strong>r₄ Flow Continuity (OFPFlowStats):</strong> ${s.r4 === 1 ? "Active traffic still at old port" : "No active flow at old port"} (${s.r4.toFixed(1)})</li>
+          <li><strong>r₅ DHCP Binding:</strong> ${s.r5 === 1 ? "Unvalidated IP change" : "IP-MAC binding valid"} (${s.r5.toFixed(1)})</li>
+        `;
+      } else {
+        pktList.innerHTML = `<li>Waiting for migration claim to trigger 5-signal verification...</li>`;
+      }
+    }
+
+    function playTimeline(data) {
+      if (rafId) cancelAnimationFrame(rafId);
+      currentTrace = data;
+
+      const timeline = data.timeline;
+      const box = document.getElementById("timeline");
+      box.innerHTML = "";
+      timeline.forEach((step, idx) => {
+        const div = document.createElement("div");
+        div.className = "step-item";
+        const tag = step.decision || step.packet_type;
+        div.innerHTML = `
+          <div class="step-head">
+            <span>${step.title} <small style="color:#6b7280;font-weight:400;">(t = ${step.sim_time_s.toFixed(1)}s)</small></span>
+            <span class="badge ${tag}">${tag}</span>
+          </div>
+          <div class="step-desc">${step.detail}</div>
+        `;
+        div.onclick = () => jumpToStep(idx);
+        box.appendChild(div);
+      });
+
+      const last = timeline[timeline.length - 1];
+      const lastDecisionStep = [...timeline].reverse().find((s) => s.decision);
+      const finalDec = (lastDecisionStep && lastDecisionStep.decision) || "INFO";
+      const badge = document.getElementById("finalBadge");
+      badge.textContent = finalDec;
+      badge.className = `badge ${finalDec}`;
+
+      const speedMult = Number(document.getElementById("speedSelect").value) || 1;
+      const totalSimTime = Math.max(last.sim_time_s, 0.5);
+      const startWall = performance.now();
+
+      function tick(now) {
+        const elapsedSim = ((now - startWall) / 1000.0) * speedMult;
+        const simT = Math.min(elapsedSim, totalSimTime);
+
+        // Find surrounding steps for smooth linear interpolation of Car X
+        let idx = 0;
+        for (let i = 0; i < timeline.length; i++) {
+          if (timeline[i].sim_time_s <= simT) idx = i;
+        }
+        const curr = timeline[idx];
+        const next = timeline[Math.min(idx + 1, timeline.length - 1)];
+
+        let interpX = curr.car_x;
+        if (next.sim_time_s > curr.sim_time_s) {
+          const frac = (simT - curr.sim_time_s) / (next.sim_time_s - curr.sim_time_s);
+          interpX = curr.car_x + frac * (next.car_x - curr.car_x);
+        }
+
+        document.querySelectorAll(".step-item").forEach((el, i) => el.classList.toggle("active", i === idx));
+        document.getElementById("clockLabel").textContent = `Simulation Time: ${simT.toFixed(1)} s`;
+        document.getElementById("posLabel").textContent = `Vehicle Position: ${Math.round(interpX)} m (${curr.car_rsu.toUpperCase()})`;
+
+        drawScene(interpX, curr.car_rsu, curr.attacker_x, curr.attacker_rsu, curr.decision, interpX * 0.25);
+        updateSignals(getLatestVerifiedStep(timeline, idx), data.final_profile_rsu);
+
+        if (simT < totalSimTime) {
+          rafId = requestAnimationFrame(tick);
+        }
+      }
+
+      rafId = requestAnimationFrame(tick);
+    }
+
+    function jumpToStep(idx) {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (!currentTrace) return;
+      const step = currentTrace.timeline[idx];
+      document.querySelectorAll(".step-item").forEach((el, i) => el.classList.toggle("active", i === idx));
+      document.getElementById("clockLabel").textContent = `Simulation Time: ${step.sim_time_s.toFixed(1)} s`;
+      document.getElementById("posLabel").textContent = `Vehicle Position: ${Math.round(step.car_x)} m (${step.car_rsu.toUpperCase()})`;
+      drawScene(step.car_x, step.car_rsu, step.attacker_x, step.attacker_rsu, step.decision, step.car_x * 0.25);
+      updateSignals(getLatestVerifiedStep(currentTrace.timeline, idx), currentTrace.final_profile_rsu);
+    }
+
+    async function runSimulation() {
+      const scenario = document.getElementById("scenarioSelect").value;
+      const res = await fetch("/api/simulate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scenario }),
+      });
+      const data = await res.json();
+      playTimeline(data);
+    }
+
+    document.getElementById("runBtn").addEventListener("click", runSimulation);
+    document.getElementById("scenarioSelect").addEventListener("change", runSimulation);
+
+    (async function init() {
+      cfg = await (await fetch("/api/config")).json();
+      await runSimulation();
+    })();
+  </script>
+</body>
+</html>
