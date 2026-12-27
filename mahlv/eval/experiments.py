@@ -36,7 +36,7 @@ from mahlv.testbed.scenarios import (
 )
 from mahlv.testbed.topology import generate_highway_topology, topology_to_mahlv_config
 
-DEFAULT_SEEDS: tuple[int, ...] = tuple(range(100, 110))  # 10 independent seeds
+DEFAULT_SEEDS: tuple[int, ...] = tuple(range(200, 210))  # 10 fresh held-out seeds
 
 
 @dataclass(frozen=True)
@@ -833,6 +833,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=str, default="logs/eval", help="Directory for CSV/JSON output")
     parser.add_argument("--protocol", choices=("legacy", "section8"), default="section8")
     parser.add_argument("--seed", type=int, default=42, help="Single seed for legacy mode")
+    parser.add_argument("--seed-start", type=int, default=200, help="Starting seed for 10-seed Section VIII")
     args = parser.parse_args(argv)
 
     if args.protocol == "legacy":
@@ -846,8 +847,9 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0
 
-    agg_rows = run_section8_protocol(seeds=DEFAULT_SEEDS, output_dir=args.output_dir)
-    roc_pts = run_roc_pr_sweep(seeds=DEFAULT_SEEDS, output_dir=args.output_dir)
+    seeds = tuple(range(args.seed_start, args.seed_start + 10))
+    agg_rows = run_section8_protocol(seeds=seeds, output_dir=args.output_dir)
+    roc_pts = run_roc_pr_sweep(seeds=seeds, output_dir=args.output_dir)
     print(
         f"{'Experiment':<18} {'Variant':<18} {'TPR ± CI95':<15} "
         f"{'FPR ± CI95':<15} {'F1':>5} {'p99(ms)':>7} {'Rec':>5} {'Prb':>5} {'CPU(ms)':>7} {'Mem(KB)':>7}"
