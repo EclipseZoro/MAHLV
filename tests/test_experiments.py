@@ -1,4 +1,4 @@
-"""Tests for Phase 4 Experiments E1-E6 and weight ablation runner."""
+"""Tests for Phase 4 Experiments, 10-seed Section VIII protocol, and POX repeat."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from mahlv.eval.experiments import (
     run_all_experiments,
     run_e4_delayed_disassoc,
     run_e6_weight_ablation,
+    run_roc_pr_sweep,
+    run_section8_protocol,
 )
 
 
@@ -29,7 +31,40 @@ def test_e6_weight_ablation_profiles() -> None:
 
 def test_run_all_experiments_exports_csv_and_json(tmp_path: Path) -> None:
     rows = run_all_experiments(output_dir=tmp_path, seed=42)
-    assert len(rows) > 15
+    assert len(rows) > 10
     assert (tmp_path / "experiments_summary.csv").is_file()
     assert (tmp_path / "experiments_summary.json").is_file()
-    assert main(["--output-dir", str(tmp_path)]) == 0
+    assert main(["--protocol", "legacy", "--output-dir", str(tmp_path)]) == 0
+
+
+def test_section8_protocol_multi_seed_with_e1_to_e6_and_pox(tmp_path: Path) -> None:
+    rows = run_section8_protocol(seeds=(100, 101, 102), output_dir=tmp_path)
+    experiments = {r.experiment for r in rows}
+    assert {
+        "E1_STATIC",
+        "E1_SHARED_MOBILE",
+        "E2_PER_ATTACK",
+        "E3_ABLATION",
+        "E4_SCALABILITY",
+        "E5_POX_CONTROLLER",
+        "E6_SENSITIVITY",
+    } <= experiments
+
+    assert (tmp_path / "section8_10seed_results.csv").is_file()
+    assert (tmp_path / "section8_10seed_results.json").is_file()
+
+    # Check E4 memory, p99 latency, and probes_per_claim populated
+    e4_rows = [r for r in rows if r.experiment == "E4_SCALABILITY"]
+    assert all(r.peak_memory_kb > 0.0 and r.p99_latency_ms < 10.0 for r in e4_rows)
+    assert all(r.probes_per_claim_mean >= 1.0 for r in e4_rows)
+
+    # Check E5 POX repeat achieves 100% TPR
+    e5_rows = [r for r in rows if r.experiment == "E5_POX_CONTROLLER"]
+    assert len(e5_rows) == 4
+    assert all(r.tpr_mean == 1.0 for r in e5_rows)
+
+    # Check ROC/PR sweep export
+    roc_pts = run_roc_pr_sweep(seeds=(100, 101), output_dir=tmp_path)
+    assert len(roc_pts) == 9
+    assert (tmp_path / "section8_roc_pr_curve.csv").is_file()
+    assert (tmp_path / "section8_roc_pr_curve.json").is_file()

@@ -48,6 +48,8 @@ class EvaluationMetrics:
     mean_latency_ms: float
     p99_latency_ms: float = 0.0
     peak_memory_kb: float = 0.0
+    probes_per_claim: float = 1.0
+    cpu_time_ms: float = 0.0
 
     @property
     def detection_rate(self) -> float:
@@ -243,6 +245,7 @@ def evaluate_trace_on_engine(
     sorted_lat = sorted(latencies)
     p99_idx = min(len(sorted_lat) - 1, int(0.99 * len(sorted_lat))) if sorted_lat else 0
     p99_lat = sorted_lat[p99_idx] if sorted_lat else 0.0
+    probes_per_claim = (len(trace) + recheck_count) / len(trace) if trace else 0.0
     return EvaluationMetrics(
         total_claims=len(trace),
         tp=tp,
@@ -252,4 +255,5 @@ def evaluate_trace_on_engine(
         recheck_count=recheck_count,
         mean_latency_ms=mean_lat,
         p99_latency_ms=p99_lat,
+        probes_per_claim=probes_per_claim,
     )

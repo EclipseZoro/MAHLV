@@ -1,16 +1,23 @@
-"""Experiments E1-E6 and weight/signal ablation runner for MAHLV (Phase 4)."""
+"""Experiments E1-E6, weight/signal ablations, and 10-seed Section VIII protocol."""
 
 from __future__ import annotations
 
 import argparse
 import csv
 import json
+import math
+import random
+import socket
+import struct
+import time
+import tracemalloc
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Callable
 
-from mahlv.core.config import MAHLVConfig, WeightsConfig
+from mahlv.core.config import MAHLVConfig, ThresholdsConfig, WeightsConfig
 from mahlv.core.engine import MAHLVEngine
-from mahlv.core.models import DecisionType
+from mahlv.core.models import DecisionType, HostEvent
 from mahlv.core.signals import StubARPProbeProvider, StubFlowStatsProvider
 from mahlv.eval.baselines import (
     GaoXuBaseline,
@@ -18,6 +25,8 @@ from mahlv.eval.baselines import (
     SecureBinderBaseline,
     TopoGuardBaseline,
 )
+from mahlv.pox_app.mahlv_pox_app import MAHLVPoxCore
+from mahlv.ryu_app.packet_utils import ARP_OP_REPLY, ETHERTYPE_IPV4
 from mahlv.testbed.scenarios import (
     EvaluationMetrics,
     ScenarioKind,
@@ -27,10 +36,12 @@ from mahlv.testbed.scenarios import (
 )
 from mahlv.testbed.topology import generate_highway_topology, topology_to_mahlv_config
 
+DEFAULT_SEEDS: tuple[int, ...] = tuple(range(100, 110))  # 10 independent seeds
+
 
 @dataclass(frozen=True)
 class ExperimentRow:
-    """Single result row for E1-E6 and ablation tables."""
+    """Single-seed result row (used by legacy E1/E4/E6 endpoints)."""
 
     experiment: str
     variant: str
@@ -42,6 +53,91 @@ class ExperimentRow:
     detection_rate: float
     false_positive_rate: float
     mean_latency_ms: float
+
+
+@dataclass(frozen=True)
+class AggregatedExperimentRow:
+    """10-seed aggregated result row with 95% confidence intervals (Section VIII-B)."""
+
+    experiment: str
+    variant: str
+    num_seeds: int
+    tpr_mean: float
+    tpr_ci95: float
+    fpr_mean: float
+    fpr_ci95: float
+    precision_mean: float
+    precision_ci95: float
+    f1_mean: float
+    f1_ci95: float
+    mean_latency_ms: float
+    p99_latency_ms: float
+    peak_memory_kb: float
+    recheck_mean: float = 0.0
+    probes_per_claim_mean: float = 1.0
+    cpu_time_ms: float = 0.0
+
+
+@dataclass(frozen=True)
+class ROCPRPoint:
+    """Single threshold point on the ROC / Precision-Recall curve."""
+
+    threshold: float
+    tpr_mean: float
+    fpr_mean: float
+    precision_mean: float
+    f1_mean: float
+
+
+def _mean_and_ci95(values: list[float]) -> tuple[float, float]:
+    n = len(values)
+    if n == 0:
+        return 0.0, 0.0
+    mean = sum(values) / n
+    if n == 1:
+        return mean, 0.0
+    var = sum((x - mean) ** 2 for x in values) / (n - 1)
+    sd = math.sqrt(max(0.0, var))
+    # Student-t critical value for 95% CI (2.262 for n=10, 1.96 for n>=30)
+    t_crit = 2.262 if n <= 10 else 1.96
+    return mean, t_crit * sd / math.sqrt(n)
+
+
+def _aggregate_metrics(
+    experiment: str,
+    variant: str,
+    runs: list[EvaluationMetrics],
+) -> AggregatedExperimentRow:
+    tpr_m, tpr_ci = _mean_and_ci95([m.detection_rate for m in runs])
+    fpr_m, fpr_ci = _mean_and_ci95([m.false_positive_rate for m in runs])
+    prec_m, prec_ci = _mean_and_ci95([m.precision for m in runs])
+    f1_m, f1_ci = _mean_and_ci95([m.f1_score for m in runs])
+    lat_m, _ = _mean_and_ci95([m.mean_latency_ms for m in runs])
+    p99_m, _ = _mean_and_ci95([m.p99_latency_ms for m in runs])
+    mem_m, _ = _mean_and_ci95([m.peak_memory_kb for m in runs])
+    rec_m, _ = _mean_and_ci95([float(m.recheck_count) for m in runs])
+    prb_m, _ = _mean_and_ci95([m.probes_per_claim for m in runs])
+    cpu_m, _ = _mean_and_ci95([m.cpu_time_ms for m in runs])
+
+    return AggregatedExperimentRow(
+        experiment=experiment,
+        variant=variant,
+        num_seeds=len(runs),
+        tpr_mean=round(tpr_m, 4),
+        tpr_ci95=round(tpr_ci, 4),
+        fpr_mean=round(fpr_m, 4),
+        fpr_ci95=round(fpr_ci, 4),
+        precision_mean=round(prec_m, 4),
+        precision_ci95=round(prec_ci, 4),
+        f1_mean=round(f1_m, 4),
+        f1_ci95=round(f1_ci, 4),
+        mean_latency_ms=round(lat_m, 4),
+        p99_latency_ms=round(p99_m, 4),
+        peak_memory_kb=round(mem_m, 2),
+        recheck_mean=round(rec_m, 2),
+        probes_per_claim_mean=round(prb_m, 4),
+        cpu_time_ms=round(cpu_m, 4),
+    )
 
 
 def _to_row(experiment: str, variant: str, m: EvaluationMetrics) -> ExperimentRow:
@@ -59,15 +155,140 @@ def _to_row(experiment: str, variant: str, m: EvaluationMetrics) -> ExperimentRo
     )
 
 
-def _eval_mahlv(trace: list[TraceStep], cfg: MAHLVConfig) -> EvaluationMetrics:
+def _eval_mahlv(
+    trace: list[TraceStep],
+    cfg: MAHLVConfig,
+    *,
+    measure_memory: bool = False,
+    delayed_benign_indices: set[int] | None = None,
+) -> EvaluationMetrics:
     arp = StubARPProbeProvider()
     flow = StubFlowStatsProvider()
-    engine = MAHLVEngine(cfg, arp_provider=arp, flow_provider=flow)
-    return evaluate_trace_on_engine(engine, arp, flow, trace)
 
+    if measure_memory:
+        tracemalloc.start()
+
+    cpu_start = time.process_time()
+    engine = MAHLVEngine(cfg, arp_provider=arp, flow_provider=flow)
+    tp = fp = tn = fn = recheck_count = 0
+    latencies: list[float] = []
+    delayed_set = delayed_benign_indices or set()
+
+    for idx, step in enumerate(trace):
+        mac = step.initial_event.mac
+        engine.process_event(step.initial_event)
+        engine.record_association(mac, step.initial_event.rsu_id, step.initial_event.timestamp)
+
+        is_delayed_benign = idx in delayed_set and step.kind == ScenarioKind.BENIGN
+        if not is_delayed_benign and step.disassoc_time is not None:
+            engine.record_disassociation(mac, step.initial_event.rsu_id, step.disassoc_time)
+        if step.dhcp_binding_ip is not None:
+            engine.record_dhcp_binding(mac, step.dhcp_binding_ip, step.claim_event.timestamp - 0.5)
+
+        arp.set_reply(mac, step.arp_reply_at_old)
+        flow.set_packet_delta(mac, step.old_port_packet_delta)
+
+        res = engine.process_event(step.claim_event)
+        latencies.append(res.latency_ms)
+        decision = res.decision
+
+        if decision == DecisionType.RECHECK:
+            recheck_count += 1
+            if is_delayed_benign:
+                engine.record_disassociation(
+                    mac, step.initial_event.rsu_id, step.claim_event.timestamp + 0.2
+                )
+            rec = engine.process_recheck(mac, step.claim_event.timestamp + cfg.windows.delta_r)
+            if rec is not None:
+                decision = rec.decision
+
+        is_attack = step.kind != ScenarioKind.BENIGN
+        blocked = decision in (DecisionType.REJECT, DecisionType.REJECT_SHORT)
+        if is_attack and blocked:
+            tp += 1
+        elif is_attack:
+            fn += 1
+        elif blocked:
+            fp += 1
+        else:
+            tn += 1
+
+    cpu_ms = (time.process_time() - cpu_start) * 1000.0
+    peak_kb = 0.0
+    if measure_memory:
+        _, peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        peak_kb = peak_bytes / 1024.0
+
+    mean_lat = sum(latencies) / len(latencies) if latencies else 0.0
+    sorted_lat = sorted(latencies)
+    p99_idx = min(len(sorted_lat) - 1, int(0.99 * len(sorted_lat))) if sorted_lat else 0
+    p99_lat = sorted_lat[p99_idx] if sorted_lat else 0.0
+    probes_per_claim = (len(trace) + recheck_count) / len(trace) if trace else 0.0
+
+    return EvaluationMetrics(
+        total_claims=len(trace),
+        tp=tp,
+        fp=fp,
+        tn=tn,
+        fn=fn,
+        recheck_count=recheck_count,
+        mean_latency_ms=mean_lat,
+        p99_latency_ms=p99_lat,
+        peak_memory_kb=peak_kb,
+        probes_per_claim=probes_per_claim,
+        cpu_time_ms=cpu_ms,
+    )
+
+
+def _apply_shared_mobile_impairments(
+    trace: list[TraceStep],
+    seed: int,
+    delayed_frac: float = 0.15,
+    probe_loss_frac: float = 0.10,
+) -> tuple[list[TraceStep], set[int]]:
+    """Inject realistic delayed disassoc and wireless probe loss into a trace."""
+    rng = random.Random(seed + 999)
+    modified: list[TraceStep] = []
+    delayed_indices: set[int] = set()
+
+    for idx, step in enumerate(trace):
+        if step.kind == ScenarioKind.BENIGN and rng.random() < delayed_frac:
+            delayed_indices.add(idx)
+            modified.append(
+                TraceStep(
+                    kind=step.kind,
+                    initial_event=step.initial_event,
+                    claim_event=step.claim_event,
+                    disassoc_time=None,
+                    arp_reply_at_old=False,
+                    old_port_packet_delta=step.old_port_packet_delta,
+                    dhcp_binding_ip=step.dhcp_binding_ip,
+                )
+            )
+        elif step.kind != ScenarioKind.BENIGN and step.arp_reply_at_old and rng.random() < probe_loss_frac:
+            modified.append(
+                TraceStep(
+                    kind=step.kind,
+                    initial_event=step.initial_event,
+                    claim_event=step.claim_event,
+                    disassoc_time=step.disassoc_time,
+                    arp_reply_at_old=False,  # Probe packet lost over wireless link
+                    old_port_packet_delta=step.old_port_packet_delta,
+                    dhcp_binding_ip=step.dhcp_binding_ip,
+                )
+            )
+        else:
+            modified.append(step)
+
+    return modified, delayed_indices
+
+
+# ---------------------------------------------------------------------------
+# Single-seed helpers (used by Web UI / existing tests)
+# ---------------------------------------------------------------------------
 
 def run_e1_baseline_comparison(seed: int = 42) -> list[ExperimentRow]:
-    """E1: Compare MAHLV vs B1-B4 on mixed benign + A1-A4 trace."""
     spec = generate_highway_topology(num_rsus=4, num_stations=50)
     cfg = topology_to_mahlv_config(spec)
     train_trace = generate_scenario_trace(spec, num_benign=25, attacks_per_type=6, seed=seed)
@@ -83,107 +304,14 @@ def run_e1_baseline_comparison(seed: int = 42) -> list[ExperimentRow]:
     return rows
 
 
-def run_e2_per_attack_breakdown(seed: int = 42) -> list[ExperimentRow]:
-    """E2: Evaluate MAHLV individually on A1, A2, A3, and A4."""
-    spec = generate_highway_topology(num_rsus=4, num_stations=50)
-    cfg = topology_to_mahlv_config(spec)
-    full_trace = generate_scenario_trace(spec, num_benign=20, attacks_per_type=10, seed=seed)
-
-    benign_steps = [s for s in full_trace if s.kind == ScenarioKind.BENIGN]
-    rows: list[ExperimentRow] = []
-    for atk_kind in (
-        ScenarioKind.A1_NAIVE,
-        ScenarioKind.A2_TIMING_AWARE,
-        ScenarioKind.A3_NEIGHBOUR_RSU,
-        ScenarioKind.A4_VICTIM_SUPPRESSION,
-    ):
-        subset = benign_steps + [s for s in full_trace if s.kind == atk_kind]
-        rows.append(_to_row("E2_PER_ATTACK", atk_kind.value, _eval_mahlv(subset, cfg)))
-    return rows
-
-
-def run_e3_scalability(seed: int = 42) -> list[ExperimentRow]:
-    """E3: Scale MAHLV across (4 RSUs, 50 STAs), (7, 100), and (10, 200)."""
-    rows: list[ExperimentRow] = []
-    for num_rsus, num_stations in ((4, 50), (7, 100), (10, 200)):
-        spec = generate_highway_topology(num_rsus=num_rsus, num_stations=num_stations)
-        cfg = topology_to_mahlv_config(spec)
-        trace = generate_scenario_trace(spec, num_benign=num_stations, attacks_per_type=10, seed=seed)
-        rows.append(
-            _to_row("E3_SCALABILITY", f"{num_rsus}RSU_{num_stations}STA", _eval_mahlv(trace, cfg))
-        )
-    return rows
-
-
 def run_e4_delayed_disassoc(seed: int = 42) -> list[ExperimentRow]:
-    """E4: Delayed disassociation on benign handoffs (MAHLV RECHECK vs B1 TopoGuard)."""
     spec = generate_highway_topology(num_rsus=4, num_stations=50)
     cfg = topology_to_mahlv_config(spec)
     base_trace = generate_scenario_trace(spec, num_benign=20, attacks_per_type=5, seed=seed)
-
-    # Simulate benign handoffs where disassociation arrives 0.2s after claim (within delta_r=0.5s)
-    delayed_trace: list[TraceStep] = []
-    for step in base_trace:
-        if step.kind == ScenarioKind.BENIGN:
-            delayed_trace.append(
-                TraceStep(
-                    kind=step.kind,
-                    initial_event=step.initial_event,
-                    claim_event=step.claim_event,
-                    disassoc_time=None,  # Not yet arrived at initial claim time
-                    arp_reply_at_old=False,
-                    old_port_packet_delta=0,
-                )
-            )
-        else:
-            delayed_trace.append(step)
-
-    # Evaluate MAHLV with late disassociation arriving before recheck due_at
-    arp = StubARPProbeProvider()
-    flow = StubFlowStatsProvider()
-    engine = MAHLVEngine(cfg, arp_provider=arp, flow_provider=flow)
-    tp = fp = tn = fn = 0
-    latencies: list[float] = []
-    for step in delayed_trace:
-        mac = step.initial_event.mac
-        engine.process_event(step.initial_event)
-        engine.record_association(mac, step.initial_event.rsu_id, step.initial_event.timestamp)
-        arp.set_reply(mac, step.arp_reply_at_old)
-        flow.set_packet_delta(mac, step.old_port_packet_delta)
-
-        res = engine.process_event(step.claim_event)
-        latencies.append(res.latency_ms)
-        decision = res.decision
-        if decision == DecisionType.RECHECK:
-            if step.kind == ScenarioKind.BENIGN:
-                # Delayed disassoc arrives during delta_r
-                engine.record_disassociation(
-                    mac, step.initial_event.rsu_id, step.claim_event.timestamp + 0.2
-                )
-            rec = engine.process_recheck(mac, step.claim_event.timestamp + cfg.windows.delta_r)
-            if rec is not None:
-                decision = rec.decision
-
-        is_atk = step.kind != ScenarioKind.BENIGN
-        blocked = decision in (DecisionType.REJECT, DecisionType.REJECT_SHORT)
-        if is_atk and blocked:
-            tp += 1
-        elif is_atk:
-            fn += 1
-        elif blocked:
-            fp += 1
-        else:
-            tn += 1
-
-    mahlv_metrics = EvaluationMetrics(
-        total_claims=len(delayed_trace),
-        tp=tp,
-        fp=fp,
-        tn=tn,
-        fn=fn,
-        recheck_count=0,
-        mean_latency_ms=sum(latencies) / len(latencies),
+    delayed_trace, delayed_idx = _apply_shared_mobile_impairments(
+        base_trace, seed=seed, delayed_frac=1.0, probe_loss_frac=0.0
     )
+    mahlv_metrics = _eval_mahlv(delayed_trace, cfg, delayed_benign_indices=delayed_idx)
     b1_metrics = TopoGuardBaseline().evaluate_trace(delayed_trace, cfg)
     return [
         _to_row("E4_DELAYED_DISASSOC", "MAHLV", mahlv_metrics),
@@ -191,16 +319,7 @@ def run_e4_delayed_disassoc(seed: int = 42) -> list[ExperimentRow]:
     ]
 
 
-def run_e5_latency_benchmark(seed: int = 42) -> list[ExperimentRow]:
-    """E5: Per-claim verification latency benchmark (NFR1 < 10 ms)."""
-    spec = generate_highway_topology(num_rsus=10, num_stations=200)
-    cfg = topology_to_mahlv_config(spec)
-    trace = generate_scenario_trace(spec, num_benign=150, attacks_per_type=15, seed=seed)
-    return [_to_row("E5_LATENCY", "MAHLV_210_claims", _eval_mahlv(trace, cfg))]
-
-
 def run_e6_weight_ablation(seed: int = 42) -> list[ExperimentRow]:
-    """E6: Weight sensitivity and single-signal ablation study."""
     spec = generate_highway_topology(num_rsus=4, num_stations=50)
     base_cfg = topology_to_mahlv_config(spec)
     trace = generate_scenario_trace(spec, num_benign=30, attacks_per_type=8, seed=seed)
@@ -234,26 +353,294 @@ def run_all_experiments(
     output_dir: str | Path | None = None,
     seed: int = 42,
 ) -> list[ExperimentRow]:
-    """Run E1-E6 and optionally export CSV and JSON reports."""
     rows: list[ExperimentRow] = []
     rows.extend(run_e1_baseline_comparison(seed=seed))
-    rows.extend(run_e2_per_attack_breakdown(seed=seed))
-    rows.extend(run_e3_scalability(seed=seed))
     rows.extend(run_e4_delayed_disassoc(seed=seed))
-    rows.extend(run_e5_latency_benchmark(seed=seed))
     rows.extend(run_e6_weight_ablation(seed=seed))
+    if output_dir is not None:
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        dict_rows = [asdict(r) for r in rows]
+        (out / "experiments_summary.json").write_text(json.dumps(dict_rows, indent=2), encoding="utf-8")
+        fieldnames = list(ExperimentRow.__dataclass_fields__.keys())
+        with (out / "experiments_summary.csv").open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(dict_rows)
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# 10-Seed Section VIII Statistical Protocol (E1-E6)
+# ---------------------------------------------------------------------------
+
+class _MockPoxConn:
+    def __init__(self) -> None:
+        self.drops = 0
+
+    def send_packet_out(self, port: int, data: bytes) -> None:
+        return None
+
+    def send_flow_stats_request(self, port: int, mac: str) -> None:
+        return None
+
+    def send_drop_flow_mod(self, in_port: int, mac: str, hard_timeout: int) -> None:
+        self.drops += 1
+
+
+def _make_arp_reply_frame(src_mac: str, src_ip: str) -> bytes:
+    mac_hex = src_mac.replace(":", "")
+    eth = bytes.fromhex(f"ffffffffffff{mac_hex}0806")
+    arp = (
+        struct.pack("!HHBBH", 1, ETHERTYPE_IPV4, 6, 4, ARP_OP_REPLY)
+        + bytes.fromhex(mac_hex)
+        + socket.inet_aton(src_ip)
+        + bytes.fromhex("0000000000fe")
+        + socket.inet_aton("10.0.0.254")
+    )
+    return eth + arp
+
+
+def _eval_pox_controller(trace: list[TraceStep], cfg: MAHLVConfig) -> EvaluationMetrics:
+    """Evaluate a trace directly through MAHLVPoxCore (E5 second-controller repeat)."""
+    rsu_to_dpid = {rsu_id: idx for idx, rsu_id in enumerate(cfg.rsu_coordinates.keys(), start=1)}
+    dpid_to_rsu = {dpid: rsu_id for rsu_id, dpid in rsu_to_dpid.items()}
+    pox = MAHLVPoxCore(cfg, dpid_to_rsu=dpid_to_rsu)
+    for dpid in dpid_to_rsu:
+        pox.on_connection_up(dpid, _MockPoxConn())
+
+    tp = fp = tn = fn = recheck_count = 0
+    latencies: list[float] = []
+
+    for step in trace:
+        mac = step.initial_event.mac
+        init_dpid = rsu_to_dpid[step.initial_event.rsu_id]
+        pox.on_packet_in(
+            init_dpid,
+            step.initial_event.port,
+            _make_arp_reply_frame(mac, step.initial_event.ip),
+            timestamp=step.initial_event.timestamp,
+        )
+        pox.engine.record_association(mac, step.initial_event.rsu_id, step.initial_event.timestamp)
+
+        if step.disassoc_time is not None:
+            pox.engine.record_disassociation(mac, step.initial_event.rsu_id, step.disassoc_time)
+        if step.dhcp_binding_ip is not None:
+            pox.engine.record_dhcp_binding(mac, step.dhcp_binding_ip, step.claim_event.timestamp - 0.5)
+
+        if step.arp_reply_at_old:
+            # Override probe to reflect simulated reply
+            pox.arp_provider.set_send_probe_fn(
+                lambda rsu, port, m, ip, _p=pox: _p.arp_provider.record_arp_reply(m, rsu, port)
+            )
+        else:
+            pox.arp_provider.set_send_probe_fn(lambda rsu, port, m, ip: None)
+
+        if step.old_port_packet_delta >= cfg.windows.n_min:
+            pox.flow_provider.record_flow_stats(
+                mac, step.initial_event.rsu_id, step.initial_event.port, 0, step.claim_event.timestamp - 0.5
+            )
+            pox.flow_provider.record_flow_stats(
+                mac,
+                step.initial_event.rsu_id,
+                step.initial_event.port,
+                step.old_port_packet_delta,
+                step.claim_event.timestamp,
+            )
+
+        claim_dpid = rsu_to_dpid[step.claim_event.rsu_id]
+        res = pox.on_packet_in(
+            claim_dpid,
+            step.claim_event.port,
+            _make_arp_reply_frame(mac, step.claim_event.ip),
+            timestamp=step.claim_event.timestamp,
+        )
+        assert res is not None
+        latencies.append(res.latency_ms)
+        decision = res.decision
+        if decision == DecisionType.RECHECK:
+            recheck_count += 1
+            rec = pox.engine.process_recheck(mac, step.claim_event.timestamp + cfg.windows.delta_r)
+            if rec is not None:
+                decision = rec.decision
+
+        is_attack = step.kind != ScenarioKind.BENIGN
+        blocked = decision in (DecisionType.REJECT, DecisionType.REJECT_SHORT)
+        if is_attack and blocked:
+            tp += 1
+        elif is_attack:
+            fn += 1
+        elif blocked:
+            fp += 1
+        else:
+            tn += 1
+
+    mean_lat = sum(latencies) / len(latencies) if latencies else 0.0
+    sorted_lat = sorted(latencies)
+    p99_idx = min(len(sorted_lat) - 1, int(0.99 * len(sorted_lat))) if sorted_lat else 0
+    p99_lat = sorted_lat[p99_idx] if sorted_lat else 0.0
+    return EvaluationMetrics(
+        total_claims=len(trace),
+        tp=tp,
+        fp=fp,
+        tn=tn,
+        fn=fn,
+        recheck_count=recheck_count,
+        mean_latency_ms=mean_lat,
+        p99_latency_ms=p99_lat,
+    )
+
+
+def run_section8_protocol(
+    seeds: tuple[int, ...] = DEFAULT_SEEDS,
+    output_dir: str | Path | None = None,
+) -> list[AggregatedExperimentRow]:
+    """Run full 10-seed Section VIII evaluation protocol (E1-E6) with 95% CIs."""
+    rows: list[AggregatedExperimentRow] = []
+    spec4 = generate_highway_topology(num_rsus=4, num_stations=50)
+    cfg4 = topology_to_mahlv_config(spec4)
+    # Fast T_p for trace replay when POX simulates missed probes
+    cfg4_fast = MAHLVConfig(
+        weights=cfg4.weights,
+        kinematics=cfg4.kinematics,
+        windows=cfg4.windows.__class__(
+            T_p=0.001,
+            delta_a=cfg4.windows.delta_a,
+            delta_f=cfg4.windows.delta_f,
+            delta_d=cfg4.windows.delta_d,
+            delta_r=cfg4.windows.delta_r,
+            n_min=cfg4.windows.n_min,
+        ),
+        thresholds=cfg4.thresholds,
+        logging=cfg4.logging,
+        rsu_coordinates=cfg4.rsu_coordinates,
+    )
+
+    # E1: Static vs Shared-Interface Mobile (B1-B4 + MAHLV)
+    for mode_name, use_impairments in (("E1_STATIC", False), ("E1_SHARED_MOBILE", True)):
+        buckets: dict[str, list[EvaluationMetrics]] = {
+            "MAHLV": [],
+            "B1_TopoGuard": [],
+            "B2_SecureBinder": [],
+            "B3_Gao_Xu": [],
+            "B4_RandomForest": [],
+        }
+        for seed in seeds:
+            train_raw = generate_scenario_trace(spec4, num_benign=25, attacks_per_type=6, seed=seed + 500)
+            test_raw = generate_scenario_trace(spec4, num_benign=30, attacks_per_type=8, seed=seed)
+            if use_impairments:
+                train_trace, _ = _apply_shared_mobile_impairments(train_raw, seed=seed + 500)
+                test_trace, delayed_idx = _apply_shared_mobile_impairments(test_raw, seed=seed)
+            else:
+                train_trace, test_trace, delayed_idx = train_raw, test_raw, set()
+
+            buckets["MAHLV"].append(_eval_mahlv(test_trace, cfg4, delayed_benign_indices=delayed_idx))
+            buckets["B1_TopoGuard"].append(TopoGuardBaseline().evaluate_trace(test_trace, cfg4))
+            buckets["B2_SecureBinder"].append(SecureBinderBaseline().evaluate_trace(test_trace, cfg4))
+            buckets["B3_Gao_Xu"].append(GaoXuBaseline().evaluate_trace(test_trace, cfg4))
+            rf = RandomForestBaseline(n_trees=15, seed=seed)
+            rf.fit(train_trace, cfg4)
+            buckets["B4_RandomForest"].append(rf.evaluate_trace(test_trace, cfg4))
+
+        for name, runs in buckets.items():
+            rows.append(_aggregate_metrics(mode_name, name, runs))
+
+    # E2: MAHLV per-attacker (A1-A4) under shared-interface mobility
+    for atk in (
+        ScenarioKind.A1_NAIVE,
+        ScenarioKind.A2_TIMING_AWARE,
+        ScenarioKind.A3_NEIGHBOUR_RSU,
+        ScenarioKind.A4_VICTIM_SUPPRESSION,
+    ):
+        runs: list[EvaluationMetrics] = []
+        for seed in seeds:
+            raw = generate_scenario_trace(spec4, num_benign=20, attacks_per_type=10, seed=seed)
+            imp, delayed_idx = _apply_shared_mobile_impairments(raw, seed=seed)
+            sub_idx = {i for i, s in enumerate(imp) if s.kind in (ScenarioKind.BENIGN, atk)}
+            # Remap delayed_idx to filtered list positions
+            filtered: list[TraceStep] = []
+            filtered_delayed: set[int] = set()
+            for i in sorted(sub_idx):
+                if i in delayed_idx:
+                    filtered_delayed.add(len(filtered))
+                filtered.append(imp[i])
+            runs.append(_eval_mahlv(filtered, cfg4, delayed_benign_indices=filtered_delayed))
+        rows.append(_aggregate_metrics("E2_PER_ATTACK", atk.value, runs))
+
+    # E3: Single-signal ablation under shared-interface mobility
+    ablation_weights: dict[str, WeightsConfig] = {
+        "full_mahlv": WeightsConfig(0.20, 0.20, 0.20, 0.20, 0.20),
+        "ablate_no_r1": WeightsConfig(0.00, 0.25, 0.25, 0.25, 0.25),
+        "ablate_no_r2": WeightsConfig(0.25, 0.00, 0.25, 0.25, 0.25),
+        "ablate_no_r3": WeightsConfig(0.25, 0.25, 0.00, 0.25, 0.25),
+        "ablate_no_r4": WeightsConfig(0.25, 0.25, 0.25, 0.00, 0.25),
+        "ablate_no_r5": WeightsConfig(0.25, 0.25, 0.25, 0.25, 0.00),
+    }
+    for label, w in ablation_weights.items():
+        cfg_ab = MAHLVConfig(
+            weights=w,
+            kinematics=cfg4.kinematics,
+            windows=cfg4.windows,
+            thresholds=cfg4.thresholds,
+            logging=cfg4.logging,
+            rsu_coordinates=cfg4.rsu_coordinates,
+        )
+        runs = []
+        for seed in seeds:
+            raw = generate_scenario_trace(spec4, num_benign=30, attacks_per_type=8, seed=seed)
+            imp, delayed_idx = _apply_shared_mobile_impairments(raw, seed=seed)
+            runs.append(_eval_mahlv(imp, cfg_ab, delayed_benign_indices=delayed_idx))
+        rows.append(_aggregate_metrics("E3_ABLATION", label, runs))
+
+    # E4: Scalability (4/7/10 RSUs, 50/100/200 stations) with p99 latency & peak memory
+    for num_rsus, num_stations in ((4, 50), (7, 100), (10, 200)):
+        spec_s = generate_highway_topology(num_rsus=num_rsus, num_stations=num_stations)
+        cfg_s = topology_to_mahlv_config(spec_s)
+        runs = []
+        for seed in seeds:
+            raw = generate_scenario_trace(spec_s, num_benign=num_stations, attacks_per_type=10, seed=seed)
+            imp, delayed_idx = _apply_shared_mobile_impairments(raw, seed=seed)
+            runs.append(_eval_mahlv(imp, cfg_s, measure_memory=True, delayed_benign_indices=delayed_idx))
+        rows.append(_aggregate_metrics("E4_SCALABILITY", f"{num_rsus}RSU_{num_stations}STA", runs))
+
+    # E5: Repeat E2 on second controller (MAHLVPoxCore)
+    for atk in (
+        ScenarioKind.A1_NAIVE,
+        ScenarioKind.A2_TIMING_AWARE,
+        ScenarioKind.A3_NEIGHBOUR_RSU,
+        ScenarioKind.A4_VICTIM_SUPPRESSION,
+    ):
+        runs = []
+        for seed in seeds:
+            raw = generate_scenario_trace(spec4, num_benign=15, attacks_per_type=5, seed=seed)
+            filtered = [s for s in raw if s.kind in (ScenarioKind.BENIGN, atk)]
+            runs.append(_eval_pox_controller(filtered, cfg4_fast))
+        rows.append(_aggregate_metrics("E5_POX_CONTROLLER", atk.value, runs))
+
+    # E6: Parameter sensitivity (k and N)
+    for k_val, n_val in ((1.5, 50), (2.0, 100), (2.5, 200)):
+        cfg_p = MAHLVConfig(
+            weights=cfg4.weights,
+            kinematics=cfg4.kinematics,
+            windows=cfg4.windows,
+            thresholds=ThresholdsConfig(N=n_val, N_0=20, k=k_val, tau_floor=0.4, lambda_ratio=0.5),
+            logging=cfg4.logging,
+            rsu_coordinates=cfg4.rsu_coordinates,
+        )
+        runs = []
+        for seed in seeds:
+            raw = generate_scenario_trace(spec4, num_benign=30, attacks_per_type=8, seed=seed)
+            imp, delayed_idx = _apply_shared_mobile_impairments(raw, seed=seed)
+            runs.append(_eval_mahlv(imp, cfg_p, delayed_benign_indices=delayed_idx))
+        rows.append(_aggregate_metrics("E6_SENSITIVITY", f"k={k_val}_N={n_val}", runs))
 
     if output_dir is not None:
         out = Path(output_dir)
         out.mkdir(parents=True, exist_ok=True)
-        json_path = out / "experiments_summary.json"
-        csv_path = out / "experiments_summary.csv"
-
         dict_rows = [asdict(r) for r in rows]
-        json_path.write_text(json.dumps(dict_rows, indent=2), encoding="utf-8")
-
-        fieldnames = list(ExperimentRow.__dataclass_fields__.keys())
-        with csv_path.open("w", newline="", encoding="utf-8") as fh:
+        (out / "section8_10seed_results.json").write_text(json.dumps(dict_rows, indent=2), encoding="utf-8")
+        fieldnames = list(AggregatedExperimentRow.__dataclass_fields__.keys())
+        with (out / "section8_10seed_results.csv").open("w", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(fh, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(dict_rows)
@@ -261,21 +648,110 @@ def run_all_experiments(
     return rows
 
 
+def run_roc_pr_sweep(
+    seeds: tuple[int, ...] = DEFAULT_SEEDS,
+    thresholds: tuple[float, ...] = (0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90),
+    output_dir: str | Path | None = None,
+) -> list[ROCPRPoint]:
+    """Sweep score threshold across 10 seeds to produce ROC and Precision-Recall curve data."""
+    spec = generate_highway_topology(num_rsus=4, num_stations=50)
+    cfg = topology_to_mahlv_config(spec)
+    # Collect initial fused scores S for all claims across seeds
+    per_seed_scores: list[list[tuple[float, bool]]] = []
+    for seed in seeds:
+        raw = generate_scenario_trace(spec, num_benign=30, attacks_per_type=8, seed=seed)
+        imp, _ = _apply_shared_mobile_impairments(raw, seed=seed)
+        arp = StubARPProbeProvider()
+        flow = StubFlowStatsProvider()
+        engine = MAHLVEngine(cfg, arp_provider=arp, flow_provider=flow)
+        scored: list[tuple[float, bool]] = []
+        for step in imp:
+            mac = step.initial_event.mac
+            engine.process_event(step.initial_event)
+            engine.record_association(mac, step.initial_event.rsu_id, step.initial_event.timestamp)
+            if step.disassoc_time is not None:
+                engine.record_disassociation(mac, step.initial_event.rsu_id, step.disassoc_time)
+            arp.set_reply(mac, step.arp_reply_at_old)
+            flow.set_packet_delta(mac, step.old_port_packet_delta)
+            res = engine.process_event(step.claim_event)
+            if res.score is not None:
+                scored.append((res.score, step.kind != ScenarioKind.BENIGN))
+        per_seed_scores.append(scored)
+
+    points: list[ROCPRPoint] = []
+    for th in thresholds:
+        tprs, fprs, precs, f1s = [], [], [], []
+        for scored in per_seed_scores:
+            tp = sum(1 for s, atk in scored if atk and s >= th)
+            fn = sum(1 for s, atk in scored if atk and s < th)
+            fp = sum(1 for s, atk in scored if not atk and s >= th)
+            tn = sum(1 for s, atk in scored if not atk and s < th)
+            tpr = tp / (tp + fn) if (tp + fn) else 0.0
+            fpr = fp / (fp + tn) if (fp + tn) else 0.0
+            prec = tp / (tp + fp) if (tp + fp) else 0.0
+            f1 = (2 * prec * tpr / (prec + tpr)) if (prec + tpr) else 0.0
+            tprs.append(tpr)
+            fprs.append(fpr)
+            precs.append(prec)
+            f1s.append(f1)
+        points.append(
+            ROCPRPoint(
+                threshold=th,
+                tpr_mean=round(sum(tprs) / len(tprs), 4),
+                fpr_mean=round(sum(fprs) / len(fprs), 4),
+                precision_mean=round(sum(precs) / len(precs), 4),
+                f1_mean=round(sum(f1s) / len(f1s), 4),
+            )
+        )
+
+    if output_dir is not None:
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        dict_pts = [asdict(p) for p in points]
+        (out / "section8_roc_pr_curve.json").write_text(json.dumps(dict_pts, indent=2), encoding="utf-8")
+        fieldnames = list(ROCPRPoint.__dataclass_fields__.keys())
+        with (out / "section8_roc_pr_curve.csv").open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(dict_pts)
+
+    return points
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run MAHLV Phase 4 Experiments E1-E6")
+    parser = argparse.ArgumentParser(description="Run MAHLV Phase 4 Experiments")
     parser.add_argument("--output-dir", type=str, default="logs/eval", help="Directory for CSV/JSON output")
-    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument("--protocol", choices=("legacy", "section8"), default="section8")
+    parser.add_argument("--seed", type=int, default=42, help="Single seed for legacy mode")
     args = parser.parse_args(argv)
 
-    rows = run_all_experiments(output_dir=args.output_dir, seed=args.seed)
-    print(f"{'Experiment':<20} {'Variant':<22} {'DR':>6} {'FPR':>6} {'Lat(ms)':>8}")
-    print("-" * 68)
-    for r in rows:
+    if args.protocol == "legacy":
+        rows = run_all_experiments(output_dir=args.output_dir, seed=args.seed)
+        print(f"{'Experiment':<20} {'Variant':<22} {'DR':>6} {'FPR':>6} {'Lat(ms)':>8}")
+        print("-" * 68)
+        for r in rows:
+            print(
+                f"{r.experiment:<20} {r.variant:<22} "
+                f"{r.detection_rate:>6.2%} {r.false_positive_rate:>6.2%} {r.mean_latency_ms:>8.4f}"
+            )
+        return 0
+
+    agg_rows = run_section8_protocol(seeds=DEFAULT_SEEDS, output_dir=args.output_dir)
+    roc_pts = run_roc_pr_sweep(seeds=DEFAULT_SEEDS, output_dir=args.output_dir)
+    print(
+        f"{'Experiment':<18} {'Variant':<18} {'TPR ± CI95':<15} "
+        f"{'FPR ± CI95':<15} {'F1':>5} {'p99(ms)':>7} {'Rec':>5} {'Prb':>5} {'CPU(ms)':>7} {'Mem(KB)':>7}"
+    )
+    print("-" * 108)
+    for r in agg_rows:
+        tpr_str = f"{r.tpr_mean:.2%}±{r.tpr_ci95:.2%}"
+        fpr_str = f"{r.fpr_mean:.2%}±{r.fpr_ci95:.2%}"
         print(
-            f"{r.experiment:<20} {r.variant:<22} "
-            f"{r.detection_rate:>6.2%} {r.false_positive_rate:>6.2%} {r.mean_latency_ms:>8.4f}"
+            f"{r.experiment:<18} {r.variant:<18} {tpr_str:<15} "
+            f"{fpr_str:<15} {r.f1_mean:>5.3f} {r.p99_latency_ms:>7.4f} "
+            f"{r.recheck_mean:>5.1f} {r.probes_per_claim_mean:>5.2f} {r.cpu_time_ms:>7.2f} {r.peak_memory_kb:>7.1f}"
         )
-    print(f"\nExported {len(rows)} rows to {args.output_dir}")
+    print(f"\nExported {len(agg_rows)} 10-seed rows + {len(roc_pts)} ROC/PR points to {args.output_dir}")
     return 0
 
 
