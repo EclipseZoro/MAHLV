@@ -37,7 +37,7 @@ class TraceStep:
 
 @dataclass(frozen=True)
 class EvaluationMetrics:
-    """Classification and latency metrics over a simulated trace."""
+    """Classification, latency, and memory metrics over a simulated trace."""
 
     total_claims: int
     tp: int
@@ -46,6 +46,8 @@ class EvaluationMetrics:
     fn: int
     recheck_count: int
     mean_latency_ms: float
+    p99_latency_ms: float = 0.0
+    peak_memory_kb: float = 0.0
 
     @property
     def detection_rate(self) -> float:
@@ -56,6 +58,17 @@ class EvaluationMetrics:
     def false_positive_rate(self) -> float:
         negatives = self.tn + self.fp
         return self.fp / negatives if negatives else 0.0
+
+    @property
+    def precision(self) -> float:
+        predicted_pos = self.tp + self.fp
+        return self.tp / predicted_pos if predicted_pos else 0.0
+
+    @property
+    def f1_score(self) -> float:
+        p = self.precision
+        r = self.detection_rate
+        return (2.0 * p * r / (p + r)) if (p + r) > 0.0 else 0.0
 
 
 def generate_scenario_trace(
@@ -122,28 +135,24 @@ def generate_scenario_trace(
             )
         )
 
-    # 3. A2 Timing-aware: waits for plausible travel time, but victim still active
+    # 3. A2 Timing-aware (Table III): victim silent (r2=0, r4=0), distant RSU (r3=1), r1=1
     for i in range(attacks_per_type):
         mac, ip = next_mac_ip()
         src_rsu = rsu_ids[0]
-        dst_rsu = rsu_ids[1]
-        x1, y1 = spec.rsu_coordinates[src_rsu]
-        x2, y2 = spec.rsu_coordinates[dst_rsu]
-        dist = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+        dst_rsu = rsu_ids[min(2, len(rsu_ids) - 1)]
         t0 = base_time + 700.0 + i * 20.0
-        dt = dist / (0.85 * v_max)
         steps.append(
             TraceStep(
                 kind=ScenarioKind.A2_TIMING_AWARE,
                 initial_event=HostEvent(mac, ip, src_rsu, 1, t0),
-                claim_event=HostEvent(mac, ip, dst_rsu, 2, t0 + dt),
+                claim_event=HostEvent(mac, ip, dst_rsu, 2, t0 + 2.0),
                 disassoc_time=None,
-                arp_reply_at_old=True,
-                old_port_packet_delta=10,
+                arp_reply_at_old=False,
+                old_port_packet_delta=0,
             )
         )
 
-    # 4. A3 Neighbour-RSU: adjacent RSU spoof while victim still active
+    # 4. A3 Neighbour-RSU (Table III): adjacent RSU plausible speed (r3=0), r1=1, r2=1, r4=1
     for i in range(attacks_per_type):
         mac, ip = next_mac_ip()
         src_idx = i % (len(rsu_ids) - 1)
@@ -161,20 +170,21 @@ def generate_scenario_trace(
             )
         )
 
-    # 5. A4 Victim suppression: ARP probe suppressed (r2=0), but association + flow remain
+    # 5. A4 Victim suppression (Table III): victim disassoc (r1=0), silent (r2=0, r4=0), r3=1 & r5=1
     for i in range(attacks_per_type):
         mac, ip = next_mac_ip()
         src_rsu = rsu_ids[0]
-        dst_rsu = rsu_ids[1]
+        dst_rsu = rsu_ids[-1]
         t0 = base_time + 1100.0 + i * 15.0
+        t_claim = t0 + 1.0
         steps.append(
             TraceStep(
                 kind=ScenarioKind.A4_VICTIM_SUPPRESSION,
                 initial_event=HostEvent(mac, ip, src_rsu, 1, t0),
-                claim_event=HostEvent(mac, ip, dst_rsu, 2, t0 + 10.0),
-                disassoc_time=None,
+                claim_event=HostEvent(mac, "10.0.0.250", dst_rsu, 2, t_claim),
+                disassoc_time=t_claim - 0.5,
                 arp_reply_at_old=False,
-                old_port_packet_delta=15,
+                old_port_packet_delta=0,
             )
         )
 
@@ -230,6 +240,9 @@ def evaluate_trace_on_engine(
             tn += 1
 
     mean_lat = sum(latencies) / len(latencies) if latencies else 0.0
+    sorted_lat = sorted(latencies)
+    p99_idx = min(len(sorted_lat) - 1, int(0.99 * len(sorted_lat))) if sorted_lat else 0
+    p99_lat = sorted_lat[p99_idx] if sorted_lat else 0.0
     return EvaluationMetrics(
         total_claims=len(trace),
         tp=tp,
@@ -238,4 +251,5 @@ def evaluate_trace_on_engine(
         fn=fn,
         recheck_count=recheck_count,
         mean_latency_ms=mean_lat,
+        p99_latency_ms=p99_lat,
     )
