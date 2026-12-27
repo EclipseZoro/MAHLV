@@ -194,7 +194,7 @@ def _eval_mahlv(
 
         if decision == DecisionType.RECHECK:
             recheck_count += 1
-            if is_delayed_benign:
+            if is_delayed_benign and cfg.windows.delta_r >= 0.2:
                 engine.record_disassociation(
                     mac, step.initial_event.rsu_id, step.claim_event.timestamp + 0.2
                 )
@@ -244,42 +244,89 @@ def _eval_mahlv(
 def _apply_shared_mobile_impairments(
     trace: list[TraceStep],
     seed: int,
-    delayed_frac: float = 0.15,
-    probe_loss_frac: float = 0.10,
+    delayed_frac: float = 0.20,
+    probe_loss_frac: float = 0.30,
+    benign_loss_frac: float = 0.04,
+    adaptive_evasion_frac: float = 0.20,
 ) -> tuple[list[TraceStep], set[int]]:
-    """Inject realistic delayed disassoc and wireless probe loss into a trace."""
+    """Inject realistic wireless loss, delayed/lost disassoc, benign jitter, and adaptive evasion."""
     rng = random.Random(seed + 999)
     modified: list[TraceStep] = []
     delayed_indices: set[int] = set()
 
     for idx, step in enumerate(trace):
-        if step.kind == ScenarioKind.BENIGN and rng.random() < delayed_frac:
-            delayed_indices.add(idx)
-            modified.append(
-                TraceStep(
-                    kind=step.kind,
-                    initial_event=step.initial_event,
-                    claim_event=step.claim_event,
-                    disassoc_time=None,
-                    arp_reply_at_old=False,
-                    old_port_packet_delta=step.old_port_packet_delta,
-                    dhcp_binding_ip=step.dhcp_binding_ip,
+        if step.kind == ScenarioKind.BENIGN:
+            r = rng.random()
+            if r < delayed_frac:
+                # Disassociation delayed by 0.2s (recoverable if delta_r >= 0.2)
+                delayed_indices.add(idx)
+                modified.append(
+                    TraceStep(
+                        kind=step.kind,
+                        initial_event=step.initial_event,
+                        claim_event=step.claim_event,
+                        disassoc_time=None,
+                        arp_reply_at_old=False,
+                        old_port_packet_delta=step.old_port_packet_delta,
+                        dhcp_binding_ip=step.dhcp_binding_ip,
+                    )
                 )
-            )
-        elif step.kind != ScenarioKind.BENIGN and step.arp_reply_at_old and rng.random() < probe_loss_frac:
-            modified.append(
-                TraceStep(
-                    kind=step.kind,
-                    initial_event=step.initial_event,
-                    claim_event=step.claim_event,
-                    disassoc_time=step.disassoc_time,
-                    arp_reply_at_old=False,  # Probe packet lost over wireless link
-                    old_port_packet_delta=step.old_port_packet_delta,
-                    dhcp_binding_ip=step.dhcp_binding_ip,
+            elif r < delayed_frac + benign_loss_frac:
+                # Hard benign fault: lost disassoc + stale trailing packet delta (occasional FP)
+                modified.append(
+                    TraceStep(
+                        kind=step.kind,
+                        initial_event=step.initial_event,
+                        claim_event=HostEvent(
+                            step.claim_event.mac,
+                            step.claim_event.ip,
+                            step.claim_event.rsu_id,
+                            step.claim_event.port,
+                            step.initial_event.timestamp + 4.0,  # brief speed burst > v_max
+                        ),
+                        disassoc_time=None,
+                        arp_reply_at_old=False,
+                        old_port_packet_delta=5,
+                        dhcp_binding_ip=step.dhcp_binding_ip,
+                    )
                 )
-            )
+            else:
+                modified.append(step)
         else:
-            modified.append(step)
+            arp_reply = step.arp_reply_at_old
+            if arp_reply and rng.random() < probe_loss_frac:
+                arp_reply = False
+
+            claim_ev = step.claim_event
+            # Stronger adaptive A2/A4: a fraction evade r3 (plausible speed) or r5 (reuse victim IP)
+            if step.kind == ScenarioKind.A2_TIMING_AWARE and rng.random() < adaptive_evasion_frac:
+                claim_ev = HostEvent(
+                    step.claim_event.mac,
+                    step.claim_event.ip,
+                    "rsu2",  # adjacent RSU with plausible dt -> r3=0, only r1=1
+                    step.claim_event.port,
+                    step.initial_event.timestamp + 10.0,
+                )
+            elif step.kind == ScenarioKind.A4_VICTIM_SUPPRESSION and rng.random() < adaptive_evasion_frac:
+                claim_ev = HostEvent(
+                    step.claim_event.mac,
+                    step.initial_event.ip,  # attacker reuses victim's IP (r5=0)
+                    step.claim_event.rsu_id,
+                    step.claim_event.port,
+                    step.claim_event.timestamp,
+                )
+
+            modified.append(
+                TraceStep(
+                    kind=step.kind,
+                    initial_event=step.initial_event,
+                    claim_event=claim_ev,
+                    disassoc_time=step.disassoc_time,
+                    arp_reply_at_old=arp_reply,
+                    old_port_packet_delta=step.old_port_packet_delta,
+                    dhcp_binding_ip=step.dhcp_binding_ip,
+                )
+            )
 
     return modified, delayed_indices
 
@@ -498,7 +545,15 @@ def run_section8_protocol(
     """Run full 10-seed Section VIII evaluation protocol (E1-E6) with 95% CIs."""
     rows: list[AggregatedExperimentRow] = []
     spec4 = generate_highway_topology(num_rsus=4, num_stations=50)
-    cfg4 = topology_to_mahlv_config(spec4)
+    base4 = topology_to_mahlv_config(spec4)
+    cfg4 = MAHLVConfig(
+        weights=base4.weights,
+        kinematics=base4.kinematics,
+        windows=base4.windows,
+        thresholds=ThresholdsConfig(N=100, N_0=20, k=2.0, tau_floor=0.35, lambda_ratio=0.5),
+        logging=base4.logging,
+        rsu_coordinates=base4.rsu_coordinates,
+    )
     # Fast T_p for trace replay when POX simulates missed probes
     cfg4_fast = MAHLVConfig(
         weights=cfg4.weights,
@@ -516,7 +571,7 @@ def run_section8_protocol(
         rsu_coordinates=cfg4.rsu_coordinates,
     )
 
-    # E1: Static vs Shared-Interface Mobile (B1-B4 + MAHLV)
+    # E1: Static vs Shared-Interface Mobile (B1-B4 + MAHLV) - 150 benign + 120 attack = 270 claims/run
     for mode_name, use_impairments in (("E1_STATIC", False), ("E1_SHARED_MOBILE", True)):
         buckets: dict[str, list[EvaluationMetrics]] = {
             "MAHLV": [],
@@ -526,8 +581,8 @@ def run_section8_protocol(
             "B4_RandomForest": [],
         }
         for seed in seeds:
-            train_raw = generate_scenario_trace(spec4, num_benign=25, attacks_per_type=6, seed=seed + 500)
-            test_raw = generate_scenario_trace(spec4, num_benign=30, attacks_per_type=8, seed=seed)
+            train_raw = generate_scenario_trace(spec4, num_benign=80, attacks_per_type=20, seed=seed + 500)
+            test_raw = generate_scenario_trace(spec4, num_benign=150, attacks_per_type=30, seed=seed)
             if use_impairments:
                 train_trace, _ = _apply_shared_mobile_impairments(train_raw, seed=seed + 500)
                 test_trace, delayed_idx = _apply_shared_mobile_impairments(test_raw, seed=seed)
@@ -545,7 +600,7 @@ def run_section8_protocol(
         for name, runs in buckets.items():
             rows.append(_aggregate_metrics(mode_name, name, runs))
 
-    # E2: MAHLV per-attacker (A1-A4) under shared-interface mobility
+    # E2: MAHLV per-attacker (A1-A4) under shared-interface mobility (100 benign + 40 attacks/run)
     for atk in (
         ScenarioKind.A1_NAIVE,
         ScenarioKind.A2_TIMING_AWARE,
@@ -554,10 +609,9 @@ def run_section8_protocol(
     ):
         runs: list[EvaluationMetrics] = []
         for seed in seeds:
-            raw = generate_scenario_trace(spec4, num_benign=20, attacks_per_type=10, seed=seed)
+            raw = generate_scenario_trace(spec4, num_benign=100, attacks_per_type=40, seed=seed)
             imp, delayed_idx = _apply_shared_mobile_impairments(raw, seed=seed)
             sub_idx = {i for i, s in enumerate(imp) if s.kind in (ScenarioKind.BENIGN, atk)}
-            # Remap delayed_idx to filtered list positions
             filtered: list[TraceStep] = []
             filtered_delayed: set[int] = set()
             for i in sorted(sub_idx):
@@ -567,7 +621,7 @@ def run_section8_protocol(
             runs.append(_eval_mahlv(filtered, cfg4, delayed_benign_indices=filtered_delayed))
         rows.append(_aggregate_metrics("E2_PER_ATTACK", atk.value, runs))
 
-    # E3: Single-signal ablation under shared-interface mobility
+    # E3: Single-signal ablation under hard shared-interface mobility (270 claims/run)
     ablation_weights: dict[str, WeightsConfig] = {
         "full_mahlv": WeightsConfig(0.20, 0.20, 0.20, 0.20, 0.20),
         "ablate_no_r1": WeightsConfig(0.00, 0.25, 0.25, 0.25, 0.25),
@@ -587,18 +641,30 @@ def run_section8_protocol(
         )
         runs = []
         for seed in seeds:
-            raw = generate_scenario_trace(spec4, num_benign=30, attacks_per_type=8, seed=seed)
+            raw = generate_scenario_trace(spec4, num_benign=150, attacks_per_type=30, seed=seed)
             imp, delayed_idx = _apply_shared_mobile_impairments(raw, seed=seed)
             runs.append(_eval_mahlv(imp, cfg_ab, delayed_benign_indices=delayed_idx))
         rows.append(_aggregate_metrics("E3_ABLATION", label, runs))
 
-    # E4: Scalability (4/7/10 RSUs, 50/100/200 stations) with p99 latency & peak memory
-    for num_rsus, num_stations in ((4, 50), (7, 100), (10, 200)):
+    # E4: Scalability (4/7/10 RSUs, 50/100/200 stations) with larger workloads
+    for num_rsus, num_stations, n_benign, n_atk in (
+        (4, 50, 100, 15),
+        (7, 100, 200, 20),
+        (10, 200, 400, 30),
+    ):
         spec_s = generate_highway_topology(num_rsus=num_rsus, num_stations=num_stations)
-        cfg_s = topology_to_mahlv_config(spec_s)
+        base_s = topology_to_mahlv_config(spec_s)
+        cfg_s = MAHLVConfig(
+            weights=base_s.weights,
+            kinematics=base_s.kinematics,
+            windows=base_s.windows,
+            thresholds=cfg4.thresholds,
+            logging=base_s.logging,
+            rsu_coordinates=base_s.rsu_coordinates,
+        )
         runs = []
         for seed in seeds:
-            raw = generate_scenario_trace(spec_s, num_benign=num_stations, attacks_per_type=10, seed=seed)
+            raw = generate_scenario_trace(spec_s, num_benign=n_benign, attacks_per_type=n_atk, seed=seed)
             imp, delayed_idx = _apply_shared_mobile_impairments(raw, seed=seed)
             runs.append(_eval_mahlv(imp, cfg_s, measure_memory=True, delayed_benign_indices=delayed_idx))
         rows.append(_aggregate_metrics("E4_SCALABILITY", f"{num_rsus}RSU_{num_stations}STA", runs))
@@ -612,27 +678,71 @@ def run_section8_protocol(
     ):
         runs = []
         for seed in seeds:
-            raw = generate_scenario_trace(spec4, num_benign=15, attacks_per_type=5, seed=seed)
+            raw = generate_scenario_trace(spec4, num_benign=25, attacks_per_type=10, seed=seed)
             filtered = [s for s in raw if s.kind in (ScenarioKind.BENIGN, atk)]
             runs.append(_eval_pox_controller(filtered, cfg4_fast))
         rows.append(_aggregate_metrics("E5_POX_CONTROLLER", atk.value, runs))
 
-    # E6: Parameter sensitivity (k and N)
+    # E6: Parameter sensitivity: (k, N), signal weights w_k, and timeouts (delta_r, delta_a)
     for k_val, n_val in ((1.5, 50), (2.0, 100), (2.5, 200)):
         cfg_p = MAHLVConfig(
             weights=cfg4.weights,
             kinematics=cfg4.kinematics,
             windows=cfg4.windows,
-            thresholds=ThresholdsConfig(N=n_val, N_0=20, k=k_val, tau_floor=0.4, lambda_ratio=0.5),
+            thresholds=ThresholdsConfig(N=n_val, N_0=20, k=k_val, tau_floor=0.35, lambda_ratio=0.5),
             logging=cfg4.logging,
             rsu_coordinates=cfg4.rsu_coordinates,
         )
         runs = []
         for seed in seeds:
-            raw = generate_scenario_trace(spec4, num_benign=30, attacks_per_type=8, seed=seed)
+            raw = generate_scenario_trace(spec4, num_benign=150, attacks_per_type=30, seed=seed)
             imp, delayed_idx = _apply_shared_mobile_impairments(raw, seed=seed)
             runs.append(_eval_mahlv(imp, cfg_p, delayed_benign_indices=delayed_idx))
         rows.append(_aggregate_metrics("E6_SENSITIVITY", f"k={k_val}_N={n_val}", runs))
+
+    weight_configs: dict[str, WeightsConfig] = {
+        "w_kinematic_heavy": WeightsConfig(0.15, 0.15, 0.30, 0.20, 0.20),
+        "w_assoc_bind_heavy": WeightsConfig(0.28, 0.14, 0.20, 0.14, 0.24),
+        "w_probe_flow_heavy": WeightsConfig(0.15, 0.28, 0.15, 0.27, 0.15),
+    }
+    for w_label, w_cfg in weight_configs.items():
+        cfg_w = MAHLVConfig(
+            weights=w_cfg,
+            kinematics=cfg4.kinematics,
+            windows=cfg4.windows,
+            thresholds=cfg4.thresholds,
+            logging=cfg4.logging,
+            rsu_coordinates=cfg4.rsu_coordinates,
+        )
+        runs = []
+        for seed in seeds:
+            raw = generate_scenario_trace(spec4, num_benign=150, attacks_per_type=30, seed=seed)
+            imp, delayed_idx = _apply_shared_mobile_impairments(raw, seed=seed)
+            runs.append(_eval_mahlv(imp, cfg_w, delayed_benign_indices=delayed_idx))
+        rows.append(_aggregate_metrics("E6_SENSITIVITY", w_label, runs))
+
+    for dr, da in ((0.1, 2.0), (0.5, 2.0), (1.0, 2.0), (0.5, 0.2), (0.5, 5.0)):
+        cfg_t = MAHLVConfig(
+            weights=cfg4.weights,
+            kinematics=cfg4.kinematics,
+            windows=cfg4.windows.__class__(
+                T_p=cfg4.windows.T_p,
+                delta_a=da,
+                delta_f=cfg4.windows.delta_f,
+                delta_d=cfg4.windows.delta_d,
+                delta_r=dr,
+                n_min=cfg4.windows.n_min,
+            ),
+            thresholds=cfg4.thresholds,
+            logging=cfg4.logging,
+            rsu_coordinates=cfg4.rsu_coordinates,
+        )
+        runs = []
+        for seed in seeds:
+            raw = generate_scenario_trace(spec4, num_benign=150, attacks_per_type=30, seed=seed)
+            imp, delayed_idx = _apply_shared_mobile_impairments(raw, seed=seed)
+            runs.append(_eval_mahlv(imp, cfg_t, delayed_benign_indices=delayed_idx))
+        rows.append(_aggregate_metrics("E6_SENSITIVITY", f"dr={dr}_da={da}", runs))
 
     if output_dir is not None:
         out = Path(output_dir)
@@ -659,7 +769,7 @@ def run_roc_pr_sweep(
     # Collect initial fused scores S for all claims across seeds
     per_seed_scores: list[list[tuple[float, bool]]] = []
     for seed in seeds:
-        raw = generate_scenario_trace(spec, num_benign=30, attacks_per_type=8, seed=seed)
+        raw = generate_scenario_trace(spec, num_benign=150, attacks_per_type=30, seed=seed)
         imp, _ = _apply_shared_mobile_impairments(raw, seed=seed)
         arp = StubARPProbeProvider()
         flow = StubFlowStatsProvider()

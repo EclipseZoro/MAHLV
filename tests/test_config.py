@@ -26,7 +26,7 @@ def test_load_default_yaml_config() -> None:
     assert cfg.windows.n_min == 5
     assert cfg.thresholds.N == 100
     assert cfg.thresholds.N_0 == 20
-    assert cfg.thresholds.tau_floor == 0.4
+    assert cfg.thresholds.tau_floor == 0.35
     assert cfg.thresholds.lambda_ratio == 0.5
     assert cfg.rsu_coordinates["rsu1"] == (0.0, 0.0)
     assert cfg.rsu_coordinates["rsu4"] == (750.0, 0.0)

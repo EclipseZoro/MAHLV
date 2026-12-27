@@ -63,6 +63,11 @@ def test_section8_protocol_multi_seed_with_e1_to_e6_and_pox(tmp_path: Path) -> N
     assert len(e5_rows) == 4
     assert all(r.tpr_mean == 1.0 for r in e5_rows)
 
+    # Check E6 covers (k, N), weight profiles, and timeout sweeps
+    e6_variants = {r.variant for r in rows if r.experiment == "E6_SENSITIVITY"}
+    assert "w_kinematic_heavy" in e6_variants
+    assert "dr=0.1_da=2.0" in e6_variants
+
     # Check ROC/PR sweep export
     roc_pts = run_roc_pr_sweep(seeds=(100, 101), output_dir=tmp_path)
     assert len(roc_pts) == 9

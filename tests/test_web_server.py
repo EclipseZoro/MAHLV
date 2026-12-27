@@ -36,7 +36,7 @@ def test_web_index_and_config(live_server_url: str) -> None:
         assert resp.status == 200
         cfg = json.loads(resp.read().decode("utf-8"))
         assert "rsu1" in cfg["rsu_coordinates"]
-        assert cfg["thresholds"]["tau_floor"] == 0.4
+        assert cfg["thresholds"]["tau_floor"] == 0.35
 
 
 @pytest.mark.parametrize(

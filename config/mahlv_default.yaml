@@ -24,7 +24,7 @@ thresholds:
   N: 100              # Circular sliding window capacity
   N_0: 20             # Cold-start minimum sample count
   k: 2.0              # Standard deviation multiplier
-  tau_floor: 0.4      # Minimum high threshold (must exceed max(w_k))
+  tau_floor: 0.35     # Minimum high threshold (must exceed max(w_k))
   lambda_ratio: 0.5   # Ratio tau_low / tau_high
 
 logging:
