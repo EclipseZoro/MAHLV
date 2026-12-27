@@ -99,6 +99,9 @@ def _run_rule_baseline(
             tn += 1
 
     mean_lat = sum(latencies) / len(latencies) if latencies else 0.0
+    sorted_lat = sorted(latencies)
+    p99_idx = min(len(sorted_lat) - 1, int(0.99 * len(sorted_lat))) if sorted_lat else 0
+    p99_lat = sorted_lat[p99_idx] if sorted_lat else 0.0
     return EvaluationMetrics(
         total_claims=len(trace),
         tp=tp,
@@ -107,6 +110,7 @@ def _run_rule_baseline(
         fn=fn,
         recheck_count=0,
         mean_latency_ms=mean_lat,
+        p99_latency_ms=p99_lat,
     )
 
 
