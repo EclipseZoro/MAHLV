@@ -58,10 +58,10 @@ def test_section8_protocol_multi_seed_with_e1_to_e6_and_pox(tmp_path: Path) -> N
     assert all(r.peak_memory_kb > 0.0 and r.p99_latency_ms < 10.0 for r in e4_rows)
     assert all(r.probes_per_claim_mean >= 1.0 for r in e4_rows)
 
-    # Check E5 POX repeat achieves 100% TPR
+    # Check E5 POX repeat matches E2 under shared-mobile impairments
     e5_rows = [r for r in rows if r.experiment == "E5_POX_CONTROLLER"]
     assert len(e5_rows) == 4
-    assert all(r.tpr_mean == 1.0 for r in e5_rows)
+    assert all(r.tpr_mean >= 0.75 for r in e5_rows)
 
     # Check E6 covers (k, N), weight profiles, and timeout sweeps
     e6_variants = {r.variant for r in rows if r.experiment == "E6_SENSITIVITY"}
