@@ -177,11 +177,19 @@ class MAHLVControllerCore:
     def poll_due_rechecks(self, now: float | None = None) -> list[VerificationResult]:
         """Process due RECHECK claims and enforce REJECT_SHORT drop rules."""
         ts = time.time() if now is None else now
-        results = self.engine.process_due_rechecks(ts)
-        for res in results:
-            if res.decision == DecisionType.REJECT_SHORT:
-                # Pending entry was already popped; drop rule handled if needed by caller/logs.
-                pass
+        due = self.engine.pending_rechecks.due_entries(ts)
+        results: list[VerificationResult] = []
+        for entry in due:
+            res = self.engine.process_recheck(entry.claim.mac, eval_timestamp=ts)
+            if res is not None:
+                results.append(res)
+                if res.decision == DecisionType.REJECT_SHORT:
+                    self.install_drop_rule(
+                        entry.claim.rsu_id,
+                        entry.claim.port,
+                        entry.claim.mac,
+                        self.reject_short_timeout_s,
+                    )
         return results
 
 
@@ -220,7 +228,13 @@ try:
             msg = ev.msg
             dp = msg.datapath
             in_port = msg.match["in_port"]
-            self.core.on_packet_in(dp.id, in_port, msg.data)
+            now = time.time()
+            # Fast-path ARP reply wakeup before spawning so waiting probes never deadlock the hub
+            parsed = parse_packet(msg.data)
+            if parsed is not None and parsed.arp_opcode == ARP_OP_REPLY:
+                rsu_id = self.core.registry.get_rsu_id(dp.id)
+                self.core.arp_provider.record_arp_reply(parsed.src_mac, rsu_id, in_port)
+            hub.spawn(self.core.on_packet_in, dp.id, in_port, msg.data, now)
 
         @set_ev_cls(ofp_event.EventOFPFlowStatsReply, MAIN_DISPATCHER)
         def flow_stats_reply_handler(self, ev: Any) -> None:

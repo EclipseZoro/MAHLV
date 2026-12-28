@@ -110,3 +110,34 @@ def test_controller_core_switch_features_and_drop_on_reject(tmp_path: Path) -> N
     assert len(drop_mods) == 1
     assert drop_mods[0]["instructions"] == []
     assert drop_mods[0]["hard_timeout"] == 30
+
+
+def test_controller_core_recheck_reject_short_installs_drop_rule(tmp_path: Path) -> None:
+    cfg = MAHLVConfig(
+        windows=WindowsConfig(T_p=0.01, delta_a=2.0, delta_f=2.0, delta_d=5.0, delta_r=0.5, n_min=5),
+        logging=LoggingConfig(decision_log_path=str(tmp_path / "recheck_drop.jsonl")),
+        rsu_coordinates={"rsu1": (0.0, 0.0), "rsu2": (250.0, 0.0)},
+    )
+    ctrl = MAHLVControllerCore(cfg, dpid_to_rsu={1: "rsu1", 2: "rsu2"})
+    dp1 = _MockDatapath(1)
+    dp2 = _MockDatapath(2)
+    ctrl.on_switch_features(1, dp1)
+    ctrl.on_switch_features(2, dp2)
+
+    mac_hex = "aabbcc000077"
+    mac_str = "aa:bb:cc:00:00:77"
+    ctrl.on_packet_in(1, 1, _make_arp_frame(mac_hex, "10.0.0.77"), timestamp=100.0)
+    ctrl.engine.record_association(mac_str, "rsu1", 100.0)
+
+    # Plausible speed (250m in 10s), still associated (r1=1.0 -> S=0.20 in [0.175, 0.35)) -> RECHECK
+    res = ctrl.on_packet_in(2, 1, _make_arp_frame(mac_hex, "10.0.0.77"), timestamp=110.0)
+    assert res is not None and res.decision == DecisionType.RECHECK
+
+    # Recheck fires with no disassoc -> REJECT_SHORT + drop rule with hard_timeout=5 on dp2
+    due_res = ctrl.poll_due_rechecks(110.5)
+    assert len(due_res) == 1
+    assert due_res[0].decision == DecisionType.REJECT_SHORT
+    drop_mods = [m for m in dp2.sent_msgs if m["type"] == "OFPFlowMod" and m.get("priority") == 100]
+    assert len(drop_mods) == 1
+    assert drop_mods[0]["hard_timeout"] == 5
+    assert drop_mods[0]["instructions"] == []

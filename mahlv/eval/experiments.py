@@ -17,6 +17,7 @@ from typing import Callable
 
 from mahlv.core.config import MAHLVConfig, ThresholdsConfig, WeightsConfig
 from mahlv.core.engine import MAHLVEngine
+from mahlv.core.logger import DecisionLogger
 from mahlv.core.models import DecisionType, HostEvent
 from mahlv.core.signals import StubARPProbeProvider, StubFlowStatsProvider
 from mahlv.eval.baselines import (
@@ -493,7 +494,7 @@ def _eval_pox_controller(
     """Evaluate a trace directly through MAHLVPoxCore (E5 second-controller repeat)."""
     rsu_to_dpid = {rsu_id: idx for idx, rsu_id in enumerate(cfg.rsu_coordinates.keys(), start=1)}
     dpid_to_rsu = {dpid: rsu_id for rsu_id, dpid in rsu_to_dpid.items()}
-    pox = MAHLVPoxCore(cfg, dpid_to_rsu=dpid_to_rsu)
+    pox = MAHLVPoxCore(cfg, dpid_to_rsu=dpid_to_rsu, decision_logger=DecisionLogger(None))
     for dpid in dpid_to_rsu:
         pox.on_connection_up(dpid, _MockPoxConn())
 

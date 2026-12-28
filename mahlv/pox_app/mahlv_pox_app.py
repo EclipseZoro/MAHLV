@@ -35,6 +35,7 @@ class MAHLVPoxCore:
         dpid_to_rsu: dict[int, str] | None = None,
         reject_timeout_s: int = 30,
         reject_short_timeout_s: int = 5,
+        decision_logger: DecisionLogger | None = None,
     ) -> None:
         self.config = config
         self.registry = DatapathRegistry(dpid_to_rsu)
@@ -43,7 +44,7 @@ class MAHLVPoxCore:
 
         self.arp_provider = RyuARPProbeProvider(send_probe_fn=self.send_arp_probe)
         self.flow_provider = RyuFlowStatsProvider(request_stats_fn=self.request_flow_stats)
-        self.logger = DecisionLogger(config.logging.decision_log_path)
+        self.logger = decision_logger if decision_logger is not None else DecisionLogger(config.logging.decision_log_path)
         self.engine = MAHLVEngine(
             config=config,
             arp_provider=self.arp_provider,
